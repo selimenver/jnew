@@ -126,11 +126,11 @@ public final class CommandParser {
     }
 
     private static void printHelp() {
-        System.out.println("""
-                jnew 1.0.1 - Java project generator
-
+        System.out.printf("""
+                jnew %s - Java project generator
+                
                 Usage: jnew <command> [options]
-
+                
                 Commands:
                   new <template> -n <name> [--git]  Create a project; optionally initialize Git
                   list                      List available templates
@@ -140,9 +140,9 @@ public final class CommandParser {
                   info                      Show information about the current project
                   --version, -v             Show the version
                   --help, -h                Show this help
-
+                
                 Run 'jnew <command> --help' for command usage.
-                """);
+                """, VERSION);
     }
 
     @FunctionalInterface private interface Action { int run(); }
