@@ -1,3 +1,17 @@
+# Local IDE settings
+.idea/
+
+# Generated build output
 build/
 out/
 *.class
+*.log
+
+# Temporary project directories used during development
+/AnotherTest/
+/BatchTest/
+/JarTest/
+
+# Operating system metadata
+Thumbs.db
+.DS_Store
