@@ -6,6 +6,9 @@ build/
 out/
 *.class
 *.log
+.jnew-build-*/
+.jnew-build-backup-*/
+.jnew-project-*/
 
 # Temporary project directories used during development
 /AnotherTest/

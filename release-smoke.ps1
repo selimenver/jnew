@@ -1,9 +1,53 @@
 $ErrorActionPreference = 'Stop'
 $jarPath = (Resolve-Path '.\jnew.jar').Path
 $javaPath = (Get-Command java).Source
-$root = Join-Path ([IO.Path]::GetTempPath()) ('jnew-release-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $root | Out-Null
+$tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)
+$root = Join-Path $tempParent ('jnew-release-' + [guid]::NewGuid().ToString('N'))
+$ownerToken = [guid]::NewGuid().ToString('N')
+if (Test-Path -LiteralPath $root) { throw 'Unexpected collision for the smoke-test temporary directory.' }
+New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+$ownerMarker = Join-Path $root '.jnew-smoke-owner'
+$markerBytes = [Text.Encoding]::UTF8.GetBytes($ownerToken)
+$markerStream = [IO.File]::Open($ownerMarker, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+try { $markerStream.Write($markerBytes, 0, $markerBytes.Length) } finally { $markerStream.Dispose() }
 $passed = 0
+$skipped = 0
+
+function Remove-OwnedSmokeTree {
+    if (-not (Test-Path -LiteralPath $script:root)) { return }
+    $full = [IO.Path]::GetFullPath($script:root)
+    $parent = [IO.Directory]::GetParent($full).FullName.TrimEnd([IO.Path]::DirectorySeparatorChar)
+    $validParent = $parent.Equals($script:tempParent, [StringComparison]::OrdinalIgnoreCase)
+    $validName = [IO.Path]::GetFileName($full).StartsWith('jnew-release-', [StringComparison]::Ordinal)
+    if (-not $validParent -or -not $validName) {
+        throw "Refusing to remove an unexpected temp path: $full"
+    }
+    $attributes = [IO.File]::GetAttributes($full)
+    if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Refusing to recursively remove a reparse-point temp root.' }
+    $hasOwnerMarker = Test-Path -LiteralPath $script:ownerMarker -PathType Leaf
+    $ownsDirectory = $false
+    if ($hasOwnerMarker) {
+        $markerAttributes = [IO.File]::GetAttributes($script:ownerMarker)
+        if (($markerAttributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+            $ownsDirectory = ([IO.File]::ReadAllText($script:ownerMarker) -ceq $script:ownerToken)
+        }
+    }
+    if (-not $ownsDirectory) {
+        throw 'Refusing to remove a temp directory not owned by this smoke-test run.'
+    }
+    $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $pending.Push([IO.DirectoryInfo]::new($full))
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        foreach ($item in $directory.EnumerateFileSystemInfos()) {
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refusing cleanup because a reparse point remains in the test tree: $($item.FullName)"
+            }
+            if (($item.Attributes -band [IO.FileAttributes]::Directory) -ne 0) { $pending.Push([IO.DirectoryInfo]$item) }
+        }
+    }
+    [IO.Directory]::Delete($full, $true)
+}
 
 function Invoke-Jnew([string]$cwd, [string[]]$arguments) {
     Push-Location $cwd
@@ -20,8 +64,8 @@ function Assert-Case([string]$name, [bool]$condition, [string]$details = '') {
 }
 
 try {
-    $r = Invoke-Jnew $root @('--version'); Assert-Case 'version' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.0.0'))
-    $r = Invoke-Jnew $root @('-v'); Assert-Case 'version alias' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.0.0'))
+    $r = Invoke-Jnew $root @('--version'); Assert-Case 'version' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.0.1'))
+    $r = Invoke-Jnew $root @('-v'); Assert-Case 'version alias' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.0.1'))
     $r = Invoke-Jnew $root @('--help'); Assert-Case 'help' ($r.Code -eq 0 -and $r.Text.Contains('Usage:'))
     $r = Invoke-Jnew $root @(); Assert-Case 'help with no arguments' ($r.Code -eq 0 -and $r.Text.Contains('Usage:'))
     $launcherDir = "$root\launcher"; New-Item -ItemType Directory -Path $launcherDir | Out-Null
@@ -31,7 +75,7 @@ try {
         $env:PATH = "$launcherDir;$savedPath"
         $launcher = & cmd.exe /c 'jnew.bat --version' 2>&1; $launcherCode = $LASTEXITCODE
     } finally { $env:PATH = $savedPath }
-    Assert-Case 'Windows launcher through PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.0.0'))
+    Assert-Case 'Windows launcher through PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.0.1'))
     $r = Invoke-Jnew $root @('list'); Assert-Case 'list' ($r.Code -eq 0 -and $r.Text.Contains('console'))
     $r = Invoke-Jnew $root @('new','console','-n','TestConsole'); Assert-Case 'new console' ($r.Code -eq 0 -and (Test-Path "$root\TestConsole\src\Main.java") -and (Test-Path "$root\TestConsole\README.md"))
     $console = "$root\TestConsole"
@@ -46,7 +90,18 @@ try {
     $r = Invoke-Jnew $root @('new','console','-n',''); Assert-Case 'empty name' ($r.Code -ne 0)
     $r = Invoke-Jnew $root @('new','console','-n','bad-name'); Assert-Case 'invalid name' ($r.Code -ne 0)
     $r = Invoke-Jnew $root @('new','console','-n','TestConsole'); Assert-Case 'existing directory' ($r.Code -ne 0 -and $r.Text.Contains('already exists'))
+    $protected = "$root\ProtectedProject"; New-Item -ItemType Directory -Path $protected | Out-Null; Set-Content "$protected\sentinel.txt" 'keep-me'
+    $r = Invoke-Jnew $root @('new','console','-n','ProtectedProject'); Assert-Case 'existing project content preserved' ($r.Code -ne 0 -and (Get-Content "$protected\sentinel.txt" -Raw).Trim() -eq 'keep-me')
+    $racing = @()
+    for ($i = 0; $i -lt 4; $i++) {
+        $racing += Start-Process -FilePath $javaPath -ArgumentList @('-jar', "`"$jarPath`"", 'new', 'console', '-n', 'RaceProject') -WorkingDirectory $root -PassThru -NoNewWindow
+    }
+    Wait-Process -Id $racing.Id
+    $successes = @($racing | Where-Object { $_.ExitCode -eq 0 }).Count
+    Assert-Case 'concurrent project creation has one winner' ($successes -eq 1 -and (Test-Path "$root\RaceProject\src\Main.java") -and @(Get-ChildItem -Force $root -Directory -Filter '.jnew-project-*').Count -eq 0)
     $r = Invoke-Jnew $root @('unknown'); Assert-Case 'unknown command' ($r.Code -ne 0 -and $r.Text.Contains('Unknown command'))
+    $terminalArgument = ([string][char]27) + '[2J'
+    $r = Invoke-Jnew $root @($terminalArgument); Assert-Case 'terminal controls escaped in errors' ($r.Code -ne 0 -and -not $r.Text.Contains([char]27) -and $r.Text.Contains('\u001B'))
     $r = Invoke-Jnew $root @('build'); Assert-Case 'missing src' ($r.Code -ne 0 -and $r.Text.Contains('not found'))
     $empty = "$root\Empty"; New-Item -ItemType Directory -Path "$empty\src" -Force | Out-Null
     $r = Invoke-Jnew $empty @('build'); Assert-Case 'empty src' ($r.Code -ne 0 -and $r.Text.Contains('No Java source'))
@@ -66,6 +121,9 @@ try {
     $r = Invoke-Jnew $exitApp @('run'); Assert-Case 'application exit code' ($r.Code -eq 7) "actual=$($r.Code)"
     $r = Invoke-Jnew $console @('info'); Assert-Case 'info' ($r.Code -eq 0 -and $r.Text.Contains('Project: TestConsole') -and $r.Text.Contains('Java sources: 1'))
     $r = Invoke-Jnew $console @('clean'); Assert-Case 'clean' ($r.Code -eq 0 -and -not (Test-Path "$console\build"))
+    $cleanData = "$root\CleanData"; New-Item -ItemType Directory -Path "$cleanData\build\nested" -Force | Out-Null
+    Set-Content "$cleanData\build\nested\Generated.class" 'class-bytes'; Set-Content "$cleanData\build\keep.txt" 'keep-me'
+    $r = Invoke-Jnew $cleanData @('clean'); Assert-Case 'clean preserves non-class content' ($r.Code -eq 0 -and (Test-Path "$cleanData\build\keep.txt") -and -not (Test-Path "$cleanData\build\nested\Generated.class"))
     $r = Invoke-Jnew $root @('build','extra'); Assert-Case 'invalid options' ($r.Code -ne 0)
     $noCompiler = "$root\NoCompiler"; New-Item -ItemType Directory -Path "$noCompiler\src" -Force | Out-Null; Set-Content "$noCompiler\src\Main.java" 'class Main {}'
     & jlink --add-modules java.base --output "$root\runtime"
@@ -79,7 +137,79 @@ try {
         finally { Pop-Location }
     } finally { $env:PATH = $savedPath }
     Assert-Case 'missing javac' ($missingCompilerCode -ne 0 -and ($missingCompiler -join "`n").Contains('javac')) ($missingCompiler -join "`n")
-    Write-Output "RESULT: $passed checks passed"
+    $largeSource = "$root\LargeSource"; New-Item -ItemType Directory -Path "$largeSource\src" -Force | Out-Null
+    $largeFile = [IO.File]::OpenWrite("$largeSource\src\Large.java"); try { $largeFile.SetLength(16MB + 1) } finally { $largeFile.Dispose() }
+    $r = Invoke-Jnew $largeSource @('build'); Assert-Case 'source size limit' ($r.Code -ne 0 -and $r.Text.Contains('16 MiB'))
+    $configProject = "$root\ConfigProject"; New-Item -ItemType Directory -Path "$configProject\src" -Force | Out-Null
+    Set-Content "$configProject\src\Main.java" 'public class Main { public static void main(String[] args) { System.out.println("config-ok"); } }'
+    Set-Content "$configProject\jnew.json" '{ "mainClass": "Main" trailing }'
+    $r = Invoke-Jnew $configProject @('run'); Assert-Case 'malformed configuration rejected' ($r.Code -ne 0 -and $r.Text.Contains('Invalid jnew.json')) $r.Text
+    Set-Content "$configProject\jnew.json" '{ "mainClass": "Main", "mainClass": "Main" }'
+    $r = Invoke-Jnew $configProject @('run'); Assert-Case 'duplicate configuration key rejected' ($r.Code -ne 0 -and $r.Text.Contains('duplicate object key')) $r.Text
+    Set-Content "$configProject\jnew.json" '{ "mainClass": "\u１２３４" }'
+    $r = Invoke-Jnew $configProject @('run'); Assert-Case 'invalid JSON unicode escape rejected' ($r.Code -ne 0 -and $r.Text.Contains('invalid unicode escape')) $r.Text
+    Set-Content "$configProject\jnew.json" '{ "description": "\"mainClass\": \"Missing\"" }'
+    $r = Invoke-Jnew $configProject @('run'); Assert-Case 'nested config text is not interpreted' ($r.Code -eq 0 -and $r.Text.Contains('config-ok')) $r.Text
+    Set-Content "$configProject\jnew.json" (' ' * 65537)
+    $r = Invoke-Jnew $configProject @('run'); Assert-Case 'configuration size limit' ($r.Code -ne 0 -and $r.Text.Contains('64 KiB'))
+    $processorProject = "$root\ProcessorProject"; New-Item -ItemType Directory -Path "$processorProject\src","$processorProject\META-INF\services","$processorProject\processor-src" -Force | Out-Null
+    Set-Content "$processorProject\processor-src\MarkerProcessor.java" @'
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Set;
+import javax.annotation.processing.AbstractProcessor;
+import javax.annotation.processing.RoundEnvironment;
+import javax.lang.model.SourceVersion;
+import javax.lang.model.element.TypeElement;
+public class MarkerProcessor extends AbstractProcessor {
+    public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment round) {
+        try { Files.writeString(Path.of("processor-ran"), "yes"); } catch (Exception e) { throw new RuntimeException(e); }
+        return false;
+    }
+    public SourceVersion getSupportedSourceVersion() { return SourceVersion.latestSupported(); }
+    public Set<String> getSupportedAnnotationTypes() { return Set.of("*"); }
+}
+'@
+    Set-Content "$processorProject\META-INF\services\javax.annotation.processing.Processor" 'MarkerProcessor'
+    Set-Content "$processorProject\src\Main.java" 'public class Main { }'
+    Push-Location $processorProject
+    try { & javac -proc:none -d . processor-src\MarkerProcessor.java; if ($LASTEXITCODE -ne 0) { throw 'Could not compile the smoke-test annotation processor.' } }
+    finally { Pop-Location }
+    $oldJavacOptions = $env:JDK_JAVAC_OPTIONS
+    try {
+        $env:JDK_JAVAC_OPTIONS = '-processor MarkerProcessor'
+        $r = Invoke-Jnew $processorProject @('build')
+    } finally { $env:JDK_JAVAC_OPTIONS = $oldJavacOptions }
+    Assert-Case 'annotation processors disabled during build' ($r.Code -eq 0 -and -not (Test-Path "$processorProject\processor-ran")) $r.Text
+
+    if ($env:OS -eq 'Windows_NT') {
+        $outside = "$root\outside"; New-Item -ItemType Directory -Path "$outside","$root\LinkProject\src\pkg","$root\LinkProject\build" -Force | Out-Null
+        Set-Content "$outside\Main.class" 'outside-sentinel'
+        Set-Content "$root\LinkProject\src\pkg\Main.java" 'package pkg; public class Main { public static void main(String[] args) {} }'
+        $junction = "$root\LinkProject\build\pkg"
+        $mklink = & cmd.exe /c "mklink /J `"$junction`" `"$outside`"" 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            $r = Invoke-Jnew "$root\LinkProject" @('build'); Assert-Case 'builder rejects nested junction' ($r.Code -ne 0 -and (Get-Content "$outside\Main.class" -Raw).Trim() -eq 'outside-sentinel') $r.Text
+            $r = Invoke-Jnew "$root\LinkProject" @('clean'); Assert-Case 'clean rejects nested junction' ($r.Code -ne 0 -and (Get-Content "$outside\Main.class" -Raw).Trim() -eq 'outside-sentinel') $r.Text
+            [IO.Directory]::Delete($junction, $false)
+        } else {
+            $skipped++; Write-Output 'SKIP: nested junction regression (junction creation unavailable)'
+        }
+        New-Item -ItemType Directory -Path "$outside\source" -Force | Out-Null
+        Set-Content "$outside\source\External.java" 'public class External { }'
+        $sourceLinkProject = "$root\SourceLinkProject"; New-Item -ItemType Directory -Path "$sourceLinkProject\src" -Force | Out-Null
+        $sourceJunction = "$sourceLinkProject\src\external"
+        $sourceLink = & cmd.exe /c "mklink /J `"$sourceJunction`" `"$outside\source`"" 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            $r = Invoke-Jnew $sourceLinkProject @('build'); Assert-Case 'builder rejects source junction' ($r.Code -ne 0 -and -not (Test-Path "$sourceLinkProject\build")) $r.Text
+            [IO.Directory]::Delete($sourceJunction, $false)
+        } else {
+            $skipped++; Write-Output 'SKIP: source junction regression (junction creation unavailable)'
+        }
+    } else {
+        $skipped++; Write-Output 'SKIP: Windows reparse-point regression on non-Windows host'
+    }
+    Write-Output "RESULT: $passed checks passed; $skipped skipped"
 } finally {
-    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    Remove-OwnedSmokeTree
 }

@@ -23,7 +23,7 @@ Place `jnew.jar` and `jnew.bat` in the same directory. On Windows, open **Enviro
 | `jnew build` | Compile Java files recursively from `src` into `build`. |
 | `jnew run` | Build and run the single detected entry point. |
 | `jnew run --main example.app.Main` | Build and run the selected fully qualified class. |
-| `jnew clean` | Remove the current project's generated `build` directory. |
+| `jnew clean` | Remove regular `.class` files under `build`, preserving other files. |
 | `jnew info` | Show project name, type estimate, source count, build path, and buildability. |
 
 `jnew run` chooses an entry point in this order: `--main`, `mainClass` in `jnew.json`, then automatic detection of compiled classes. For example:
@@ -73,9 +73,22 @@ finally { Pop-Location }
 Run the release smoke checks with `pwsh -NoProfile -File .\release-smoke.ps1`.
 
 ## The Purpose
+
 Java is a very capable language but has also acquired a reputation for being very verbose (often requiring excessive code to perform relatively simple tasks).
+
 Whilst recent versions of Java have introduced some great features to assist in producing well structured and less verbose code, I believe there are further opportunities to enhance the Java developer experience without relying on our IDE.
+
 To address these opportunities I created jnew, which i inspired from .NET's 'dotnet new' utility.
+
+## Security behavior and limits
+
+Project creation writes into a new staging directory, creates files without replacing existing files, and publishes the completed directory only if the destination is still free. Error output escapes terminal control characters.
+
+Build and project inspection reject symbolic links, provider-reported filesystem reparse points, special files, and directories that cross a detectable filesystem boundary. Tree walks are limited to 50,000 entries; source input is limited to 10,000 Java files, 16 MiB per source file, and 256 MiB total. Compiled output is limited to 20,000 classes, 16 MiB per class, and 512 MiB total. Compilation has a 10-minute limit, and configuration is limited to 64 KiB. `jnew build` disables Java annotation processing and compiles a staged source snapshot. `jnew clean` removes regular `.class` files and empty directories; it preserves other files.
+
+The `jnew.json` configuration is validated as JSON, rejects duplicate object keys and invalid `mainClass` values, and is bounded in size and nesting depth.
+
+Java's portable filesystem APIs cannot identify every platform-specific reparse point or same-volume mount. On Windows, junction detection depends on the JDK filesystem provider reporting a link or `isOther` attribute; a same-volume mount reported as an ordinary directory may not be distinguishable. Avoid running build or clean on untrusted trees when the filesystem provider cannot report those boundaries. `jnew run` deliberately executes the selected application's code and is not a sandbox.
 
 ## License
 

@@ -1,7 +1,12 @@
 
 import java.io.IOException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Set;
 
 public final class ProjectGenerator {
@@ -30,21 +35,34 @@ public final class ProjectGenerator {
         if (!isValidProjectName(name)) {
             return CommandParser.error("'" + name + "' is not a valid Java project name.", "Use a Java identifier (letters, digits, and underscores; do not start with a digit or use a keyword).");
         }
-        Path root = Path.of(name);
-        if (Files.exists(root)) {
-            return CommandParser.error("The path '" + root + "' already exists.", "Choose another project name; jnew does not overwrite existing files.");
-        }
+        Path parent = Path.of("").toAbsolutePath().normalize();
+        Path root = parent.resolve(name);
+        Path staging = null;
         try {
-            Files.createDirectory(root);
-            Files.createDirectories(root.resolve("src"));
-            if (template.equals("console")) writeConsole(root);
-            else writeLibrary(root, name);
-            Files.writeString(root.resolve(".gitignore"), "build/\n*.class\n");
-            Files.writeString(root.resolve("README.md"), readme(name, template));
-            System.out.println("Created " + template + " project '" + name + "'.");
+            if (Files.exists(root, LinkOption.NOFOLLOW_LINKS)) {
+                return CommandParser.error("The path '" + root + "' already exists.", "Choose another project name; jnew does not overwrite existing files.");
+            }
+            staging = Files.createTempDirectory(parent, ".jnew-project-");
+            Files.createDirectory(staging.resolve("src"));
+            if (template.equals("console")) writeConsole(staging);
+            else writeLibrary(staging, name);
+            writeNew(staging.resolve(".gitignore"), "build/\n*.class\n");
+            writeNew(staging.resolve("README.md"), readme(name, template));
+            // No REPLACE_EXISTING: if another process creates the destination, the move fails.
+            Files.move(staging, root);
+            System.out.println("Created " + template + " project '" + CommandParser.safeDisplay(name) + "'.");
             return 0;
-        } catch (IOException e) {
+        } catch (java.nio.file.FileAlreadyExistsException e) {
+            return CommandParser.error("The path '" + root + "' already exists.", "Choose another project name; jnew does not overwrite existing files.");
+        } catch (IOException | SecurityException e) {
             return CommandParser.error("Could not create project '" + name + "': " + e.getMessage(), "Check that the destination is writable and try again.");
+        } finally {
+            // If publication failed, clean only our random staging directory without following links.
+            try {
+                if (staging != null && Files.exists(staging, LinkOption.NOFOLLOW_LINKS)) deleteTreeNoFollow(staging);
+            } catch (IOException | SecurityException e) {
+                System.err.println("Warning: could not remove temporary project files: " + e.getMessage());
+            }
         }
     }
 
@@ -61,7 +79,7 @@ public final class ProjectGenerator {
     }
 
     private static void writeConsole(Path root) throws IOException {
-        Files.writeString(root.resolve("src").resolve("Main.java"), """
+        writeNew(root.resolve("src").resolve("Main.java"), """
                 public class Main {
                     public static void main(String[] args) {
                         System.out.println("Hello, World!");
@@ -71,7 +89,7 @@ public final class ProjectGenerator {
     }
 
     private static void writeLibrary(Path root, String name) throws IOException {
-        Files.writeString(root.resolve("src").resolve(name + ".java"), """
+        writeNew(root.resolve("src").resolve(name + ".java"), """
                 /** Example API for the %s library. */
                 public final class %s {
                     private %s() { }
@@ -81,6 +99,24 @@ public final class ProjectGenerator {
                     }
                 }
                 """.formatted(name, name, name, name));
+    }
+
+    private static void writeNew(Path file, String contents) throws IOException {
+        Files.writeString(file, contents, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+    }
+
+    private static void deleteTreeNoFollow(Path root) throws IOException {
+        Files.walkFileTree(root, new SimpleFileVisitor<>() {
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                Files.delete(file);
+                return FileVisitResult.CONTINUE;
+            }
+            @Override public FileVisitResult postVisitDirectory(Path directory, IOException error) throws IOException {
+                if (error != null) throw error;
+                Files.delete(directory);
+                return FileVisitResult.CONTINUE;
+            }
+        });
     }
 
     private static String readme(String name, String template) {

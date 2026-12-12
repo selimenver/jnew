@@ -2,7 +2,7 @@ import java.util.Arrays;
 
 /** Parses the jnew command line and delegates work to the relevant component. */
 public final class CommandParser {
-    private static final String VERSION = "1.0.0";
+    private static final String VERSION = "1.0.1";
 
     private CommandParser() { }
 
@@ -79,9 +79,28 @@ public final class CommandParser {
     }
 
     static int error(String message, String hint) {
-        System.err.println("Error: " + message);
-        if (hint != null && !hint.isBlank()) System.err.println("  " + hint);
+        System.err.println("Error: " + safeDisplay(message));
+        if (hint != null && !hint.isBlank()) System.err.println("  " + safeDisplay(hint));
         return 2;
+    }
+
+    static String safeDisplay(String value) {
+        StringBuilder safe = new StringBuilder();
+        int limit = Math.min(value.length(), 1_024);
+        for (int i = 0; i < limit;) {
+            int codePoint = value.codePointAt(i);
+            i += Character.charCount(codePoint);
+            int type = Character.getType(codePoint);
+            if (Character.isISOControl(codePoint) || type == Character.FORMAT) {
+                safe.append("\\u");
+                String hex = Integer.toHexString(codePoint).toUpperCase(java.util.Locale.ROOT);
+                safe.append("0".repeat(Math.max(0, 4 - hex.length()))).append(hex);
+            } else {
+                safe.appendCodePoint(codePoint);
+            }
+        }
+        if (value.length() > limit) safe.append("…");
+        return safe.toString();
     }
 
     private static boolean isHelp(String arg) { return arg.equals("--help") || arg.equals("-h"); }
@@ -104,7 +123,7 @@ public final class CommandParser {
 
     private static void printHelp() {
         System.out.println("""
-                jnew 1.0.0 - Java project generator
+                jnew 1.0.1 - Java project generator
 
                 Usage: jnew <command> [options]
 
@@ -113,7 +132,7 @@ public final class CommandParser {
                   list                      List available templates
                   build                     Compile sources from ./src into ./build
                   run [--main <class>]      Build and run a project entry point
-                  clean                     Remove generated ./build output
+                  clean                     Remove generated .class files under ./build
                   info                      Show information about the current project
                   --version, -v             Show the version
                   --help, -h                Show this help
