@@ -72,6 +72,11 @@ finally { Pop-Location }
 
 Run the release smoke checks with `pwsh -NoProfile -File .\release-smoke.ps1`.
 
+## The Purpose
+Java is a very capable language but has also acquired a reputation for being very verbose (often requiring excessive code to perform relatively simple tasks).
+Whilst recent versions of Java have introduced some great features to assist in producing well structured and less verbose code, I believe there are further opportunities to enhance the Java developer experience without relying on our IDE.
+To address these opportunities I created jnew, which i inspired from .NET's 'dotnet new' utility.
+
 ## License
 
 This project is distributed under the MIT License. See [LICENSE](LICENSE).
