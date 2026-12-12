@@ -29,6 +29,10 @@ public final class ProjectGenerator {
     }
 
     public static int create(String template, String name) {
+        return create(template, name, false);
+    }
+
+    public static int create(String template, String name, boolean initializeGit) {
         if (!template.equals("console") && !template.equals("library")) {
             return CommandParser.error("Unknown template '" + template + "'.", "Available templates: console, library.");
         }
@@ -42,12 +46,22 @@ public final class ProjectGenerator {
             if (Files.exists(root, LinkOption.NOFOLLOW_LINKS)) {
                 return CommandParser.error("The path '" + root + "' already exists.", "Choose another project name; jnew does not overwrite existing files.");
             }
+            if (initializeGit && !GitInitializer.isAvailable()) {
+                return CommandParser.error("Git is unavailable, but --git was requested.", "Install Git and ensure git is on PATH, then retry.");
+            }
             staging = Files.createTempDirectory(parent, ".jnew-project-");
             Files.createDirectory(staging.resolve("src"));
             if (template.equals("console")) writeConsole(staging);
             else writeLibrary(staging, name);
             writeNew(staging.resolve(".gitignore"), "build/\n*.class\n");
             writeNew(staging.resolve("README.md"), readme(name, template));
+            if (initializeGit) {
+                try {
+                    GitInitializer.initialize(staging);
+                } catch (IOException e) {
+                    return CommandParser.error("Git initialization failed: " + e.getMessage(), "The project was not published; resolve the Git issue and retry.");
+                }
+            }
             // No REPLACE_EXISTING: if another process creates the destination, the move fails.
             Files.move(staging, root);
             System.out.println("Created " + template + " project '" + CommandParser.safeDisplay(name) + "'.");

@@ -20,6 +20,8 @@ Place `jnew.jar` and `jnew.bat` in the same directory. On Windows, open **Enviro
 | `jnew list` | List the available templates. |
 | `jnew new console -n MyApp` | Create a console application. |
 | `jnew new library -n MyLibrary` | Create a reusable Java library. |
+| `jnew new console -n MyApp --git` | Create a console application and initialize an empty Git repository. |
+| `jnew new library -n MyLibrary --git` | Create a library and initialize an empty Git repository. |
 | `jnew build` | Compile Java files recursively from `src` into `build`. |
 | `jnew run` | Build and run the single detected entry point. |
 | `jnew run --main example.app.Main` | Build and run the selected fully qualified class. |
@@ -39,6 +41,8 @@ If automatic detection finds multiple valid entry points, specify one with `--ma
 ## Generated projects
 
 Each generated project contains `src`, `.gitignore`, and `README.md`. Console projects print `Hello, World!`. Library projects contain an example public class and `hello()` method. Project names must be valid Java identifiers. jnew will not overwrite an existing path.
+
+The optional `--git` flag requires Git to be installed and available on `PATH`. jnew initializes the repository in the generated project; it does not stage files or create a commit. If Git is unavailable or initialization fails, generation fails and the incomplete project is discarded.
 
 Build and run commands operate on the current working directory. A typical console project looks like:
 

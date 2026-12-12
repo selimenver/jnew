@@ -42,17 +42,21 @@ public final class CommandParser {
         if (args.length == 0) return usageError("new", "A template name is required.");
         String template = args[0];
         String name = null;
+        boolean initializeGit = false;
         for (int i = 1; i < args.length; i++) {
             if (args[i].equals("-n") || args[i].equals("--name")) {
                 if (name != null) return usageError("new", "Specify the project name only once.");
                 if (++i >= args.length) return usageError("new", "The project name is missing after " + args[i - 1] + ".");
                 name = args[i];
+            } else if (args[i].equals("--git")) {
+                if (initializeGit) return usageError("new", "Specify --git only once.");
+                initializeGit = true;
             } else {
                 return usageError("new", "Unknown option or extra argument '" + args[i] + "'.");
             }
         }
         if (name == null) return usageError("new", "A project name is required (use -n <name>). ");
-        return ProjectGenerator.create(template, name);
+        return ProjectGenerator.create(template, name, initializeGit);
     }
 
     private static int run(String[] args) {
@@ -114,7 +118,7 @@ public final class CommandParser {
 
     private static String commandUsage(String command) {
         return switch (command) {
-            case "new" -> "new <console|library> -n <name>";
+            case "new" -> "new <console|library> -n <name> [--git]";
             case "run" -> "run [--main <fully-qualified-class>]";
             case "build", "clean", "info", "list" -> command;
             default -> "--help";
@@ -128,7 +132,7 @@ public final class CommandParser {
                 Usage: jnew <command> [options]
 
                 Commands:
-                  new <template> -n <name>  Create a console or library project
+                  new <template> -n <name> [--git]  Create a project; optionally initialize Git
                   list                      List available templates
                   build                     Compile sources from ./src into ./build
                   run [--main <class>]      Build and run a project entry point

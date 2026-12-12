@@ -83,8 +83,54 @@ try {
     $r = Invoke-Jnew $console @('run'); Assert-Case 'run console' ($r.Code -eq 0 -and $r.Text.Contains('Hello, World!')) $r.Text
     $r = Invoke-Jnew $root @('new','library','-n','TestLibrary'); Assert-Case 'new library' ($r.Code -eq 0 -and (Test-Path "$root\TestLibrary\src\TestLibrary.java"))
     $library = "$root\TestLibrary"
+    Assert-Case 'Git omitted by default' (-not (Test-Path "$console\.git") -and -not (Test-Path "$library\.git"))
     $r = Invoke-Jnew $library @('build'); Assert-Case 'build library' ($r.Code -eq 0) $r.Text
     $r = Invoke-Jnew $library @('run'); Assert-Case 'library run error' ($r.Code -ne 0 -and $r.Text.Contains('No runnable main method')) $r.Text
+
+    $gitCommand = Get-Command git -ErrorAction SilentlyContinue
+    if ($gitCommand) {
+        $gitParent = Join-Path $root 'parent directory with spaces'
+        New-Item -ItemType Directory -Path $gitParent | Out-Null
+        $gitConsole = Join-Path $gitParent 'GitConsole'
+        $oldGitDir = $env:GIT_DIR
+        try {
+            $env:GIT_DIR = Join-Path $root 'should-not-be-used-as-git-dir'
+            $r = Invoke-Jnew $gitParent @('new','console','-n','GitConsole','--git')
+        } finally { $env:GIT_DIR = $oldGitDir }
+        $repoCheck = & git -C $gitConsole rev-parse --is-inside-work-tree 2>&1
+        $repoCheckCode = $LASTEXITCODE
+        Assert-Case 'console Git init in path containing spaces' ($r.Code -eq 0 -and $repoCheckCode -eq 0 -and ($repoCheck -join "`n").Trim() -eq 'true' -and (Test-Path "$gitConsole\.git")) $r.Text
+        Assert-Case 'Git init stays inside staging destination' (-not (Test-Path (Join-Path $root 'should-not-be-used-as-git-dir')))
+        $gitIgnore = Get-Content "$gitConsole\.gitignore" -Raw
+        Assert-Case 'Git project ignore rules' ($gitIgnore.Contains('build/') -and $gitIgnore.Contains('*.class'))
+        $ignored = & git -C $gitConsole check-ignore build\Main.class 2>&1
+        Assert-Case 'generated build output ignored by Git' ($LASTEXITCODE -eq 0)
+        $trackedStatus = & git -C $gitConsole status --short 2>&1
+        Assert-Case 'Git init leaves files uncommitted' ($LASTEXITCODE -eq 0 -and ($trackedStatus -join "`n").Contains('??'))
+
+        $gitLibrary = Join-Path $gitParent 'GitLibrary'
+        $r = Invoke-Jnew $gitParent @('new','library','-n','GitLibrary','--git')
+        $repoCheck = & git -C $gitLibrary rev-parse --is-inside-work-tree 2>&1
+        Assert-Case 'library Git init' ($r.Code -eq 0 -and $LASTEXITCODE -eq 0 -and ($repoCheck -join "`n").Trim() -eq 'true') $r.Text
+
+        $gitEnvNames = @('GIT_CONFIG_COUNT','GIT_CONFIG_KEY_0','GIT_CONFIG_VALUE_0')
+        $savedGitConfig = @{}
+        foreach ($key in $gitEnvNames) { $savedGitConfig[$key] = [Environment]::GetEnvironmentVariable($key, 'Process') }
+        try {
+            $env:GIT_CONFIG_COUNT = '1'
+            $env:GIT_CONFIG_KEY_0 = 'init.defaultBranch'
+            $env:GIT_CONFIG_VALUE_0 = 'invalid branch'
+            $r = Invoke-Jnew $gitParent @('new','console','-n','GitFailure','--git')
+        } finally {
+            foreach ($key in $gitEnvNames) {
+                if ($null -eq $savedGitConfig[$key]) { Remove-Item "Env:$key" -ErrorAction SilentlyContinue }
+                else { Set-Item "Env:$key" $savedGitConfig[$key] }
+            }
+        }
+        Assert-Case 'Git initialization failure aborts generation' ($r.Code -ne 0 -and $r.Text.Contains('Git initialization failed') -and -not (Test-Path (Join-Path $gitParent 'GitFailure')) -and @(Get-ChildItem -Force $gitParent -Directory -Filter '.jnew-project-*').Count -eq 0) $r.Text
+    } else {
+        $skipped++; Write-Output 'SKIP: successful Git initialization tests (Git unavailable)'
+    }
     $r = Invoke-Jnew $root @('new','unknown','-n','InvalidProject'); Assert-Case 'unknown template' ($r.Code -ne 0 -and $r.Text.Contains('Unknown template'))
     $r = Invoke-Jnew $root @('new','console'); Assert-Case 'missing name' ($r.Code -ne 0)
     $r = Invoke-Jnew $root @('new','console','-n',''); Assert-Case 'empty name' ($r.Code -ne 0)
@@ -137,6 +183,18 @@ try {
         finally { Pop-Location }
     } finally { $env:PATH = $savedPath }
     Assert-Case 'missing javac' ($missingCompilerCode -ne 0 -and ($missingCompiler -join "`n").Contains('javac')) ($missingCompiler -join "`n")
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = "$root\runtime\bin;$env:SystemRoot\System32"
+        $r = Invoke-Jnew $root @('new','console','-n','GitUnavailable','--git')
+    } finally { $env:PATH = $savedPath }
+    Assert-Case 'requested Git unavailable fails without publishing project' ($r.Code -ne 0 -and $r.Text.Contains('Git is unavailable') -and -not (Test-Path "$root\GitUnavailable")) $r.Text
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = "$root\runtime\bin;$env:SystemRoot\System32"
+        $r = Invoke-Jnew $root @('new','console','-n','GitStillOptional')
+    } finally { $env:PATH = $savedPath }
+    Assert-Case 'Git unavailable does not affect default generation' ($r.Code -eq 0 -and -not (Test-Path "$root\GitStillOptional\.git")) $r.Text
     $largeSource = "$root\LargeSource"; New-Item -ItemType Directory -Path "$largeSource\src" -Force | Out-Null
     $largeFile = [IO.File]::OpenWrite("$largeSource\src\Large.java"); try { $largeFile.SetLength(16MB + 1) } finally { $largeFile.Dispose() }
     $r = Invoke-Jnew $largeSource @('build'); Assert-Case 'source size limit' ($r.Code -ne 0 -and $r.Text.Contains('16 MiB'))
