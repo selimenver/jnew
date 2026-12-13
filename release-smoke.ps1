@@ -64,8 +64,8 @@ function Assert-Case([string]$name, [bool]$condition, [string]$details = '') {
 }
 
 try {
-    $r = Invoke-Jnew $root @('--version'); Assert-Case 'version' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.0.1'))
-    $r = Invoke-Jnew $root @('-v'); Assert-Case 'version alias' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.0.1'))
+    $r = Invoke-Jnew $root @('--version'); Assert-Case 'version' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.1.0'))
+    $r = Invoke-Jnew $root @('-v'); Assert-Case 'version alias' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.1.0'))
     $r = Invoke-Jnew $root @('--help'); Assert-Case 'help' ($r.Code -eq 0 -and $r.Text.Contains('Usage:'))
     $r = Invoke-Jnew $root @(); Assert-Case 'help with no arguments' ($r.Code -eq 0 -and $r.Text.Contains('Usage:'))
     $launcherDir = "$root\launcher"; New-Item -ItemType Directory -Path $launcherDir | Out-Null
@@ -75,7 +75,7 @@ try {
         $env:PATH = "$launcherDir;$savedPath"
         $launcher = & cmd.exe /c 'jnew.bat --version' 2>&1; $launcherCode = $LASTEXITCODE
     } finally { $env:PATH = $savedPath }
-    Assert-Case 'Windows launcher through PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.0.1'))
+    Assert-Case 'Windows launcher through PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.0'))
     $r = Invoke-Jnew $root @('list'); Assert-Case 'list' ($r.Code -eq 0 -and $r.Text.Contains('console'))
     $r = Invoke-Jnew $root @('new','console','-n','TestConsole'); Assert-Case 'new console' ($r.Code -eq 0 -and (Test-Path "$root\TestConsole\src\Main.java") -and (Test-Path "$root\TestConsole\README.md"))
     $console = "$root\TestConsole"

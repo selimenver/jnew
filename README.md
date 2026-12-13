@@ -4,12 +4,34 @@
 
 ## Requirements
 
-- JDK 17 or newer for `jnew build` and `jnew run` (`java` and `javac` must be on `PATH`).
-- Windows users can call the included `jnew.bat` launcher from PowerShell or Command Prompt.
+- Java 17 or newer is required. `java` must be on `PATH` to use either launcher; `javac` must also be on `PATH` for `jnew build` and `jnew run`.
 
 ## Installation
 
-Place `jnew.jar` and `jnew.bat` in the same directory. On Windows, open **Environment Variables** from System Properties, select your user `Path`, choose **Edit**, and add the full directory containing both files. Open a new terminal and run `jnew --help`. You can also invoke the JAR directly with `java -jar jnew.jar`.
+### Windows
+
+Place `jnew.jar` and `jnew.bat` in the same directory. Open **Environment Variables** from System Properties, select your user `Path`, choose **Edit**, and add the full directory containing both files. Open a new PowerShell or Command Prompt window and run `jnew --help`. The included `jnew.bat` launcher remains the Windows command entry point. You can also invoke the JAR directly with `java -jar jnew.jar`.
+
+### Linux
+
+Place the `jnew` shell launcher and `jnew.jar` together in a directory, for example `$HOME/.local/bin`. Make the launcher executable and run it:
+
+```sh
+chmod +x "$HOME/.local/bin/jnew"
+"$HOME/.local/bin/jnew" --help
+```
+
+Add that directory to your `PATH` if it is not already there, then you can run `jnew --help` from any working directory. Keep `jnew` and `jnew.jar` side by side: the launcher locates the JAR relative to its own location, independent of the current directory. Java 17 or newer must be installed and available as `java` on `PATH`.
+
+Example Linux commands:
+
+```sh
+jnew --version
+jnew new console -n MyApp
+cd MyApp
+jnew build
+jnew run
+```
 
 ## Commands
 
@@ -56,13 +78,23 @@ MyApp/
 
 ## Build jnew from source
 
-From the repository root in PowerShell:
+From the repository root on Windows, in PowerShell:
 
 ```powershell
 New-Item -ItemType Directory -Force build | Out-Null
 javac --release 17 -d build src\*.java
 jar --create --file jnew.jar --manifest MANIFEST.MF -C build .
 java -jar jnew.jar --version
+```
+
+On Linux, from the repository root:
+
+```sh
+mkdir -p build
+javac --release 17 -d build src/*.java
+jar --create --file jnew.jar --manifest MANIFEST.MF -C build .
+chmod +x jnew
+./jnew --version
 ```
 
 To smoke-test the generated application:
@@ -74,7 +106,7 @@ try { java -jar ..\jnew.jar build; java -jar ..\jnew.jar run }
 finally { Pop-Location }
 ```
 
-Run the release smoke checks with `pwsh -NoProfile -File .\release-smoke.ps1`.
+Run the Windows release smoke checks with `pwsh -NoProfile -File .\release-smoke.ps1`. On Linux, run the launcher checks with `sh ./linux-launcher-smoke.sh` (the script needs `mktemp`, `cp`, `cmp`, and `grep`).
 
 ## The Purpose
 
