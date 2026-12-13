@@ -4,7 +4,7 @@
 
 ## Requirements
 
-- Java 17 or newer is required. `java` must be on `PATH` to use either launcher; `javac` must also be on `PATH` for `jnew build` and `jnew run`.
+- Java 17 or newer is required. On Windows, the launcher prefers `JAVA_HOME\bin\java.exe` when present and otherwise uses `java.exe` from PATH. The Linux launcher uses `java` from PATH. `javac` must also be on PATH for `jnew build` and `jnew run`.
 - Supported operating systems: Windows and Linux.
 
 ## Installation
@@ -15,7 +15,7 @@ For a first-time install, extract `jnew-windows.zip`, open the extracted `jnew-w
 
 You can also run `java -jar jnew.jar install` or `java -jar jnew.jar uninstall` from a directory containing `jnew.jar` and `jnew.bat`. These commands use the same per-user location and ownership checks.
 
-For manual installation, place `jnew.jar` and `jnew.bat` in one directory and add that directory to your user PATH through Windows Environment Variables. The included batch launcher remains the Windows command entry point. You can invoke the JAR directly with `java -jar jnew.jar`.
+For manual installation, place `jnew.jar` and `jnew.bat` in one directory and add that directory to your user PATH through Windows Environment Variables. The batch launcher checks `JAVA_HOME` first, then PATH, and gives a Java 17+ diagnostic if the selected runtime is older. The JAR manifest starts a small Java 8-compatible bootstrap that checks the runtime before loading the Java 17 application classes, so direct `java -jar jnew.jar` also gives a clear diagnostic on Java 8.
 
 ### Linux
 
@@ -90,24 +90,22 @@ MyApp/
 
 ## Build jnew from source
 
-From the repository root on Windows, in PowerShell:
+Use the production-only build script from the repository root. Each script stages sources into a new unique directory under the ignored `build/` directory, compiles the application with `--release 17` and the bootstrap with `--release 8`, and copies non-Java files under `src/` as production resources. The build verifies every JAR entry against the clean class/resource output and the release manifest before atomically publishing `jnew.jar`; existing build output is never reused. Symlinked/reparse source paths are rejected.
 
 ```powershell
-New-Item -ItemType Directory -Force build | Out-Null
-javac --release 17 -d build src\*.java
-jar --create --file jnew.jar --manifest MANIFEST.MF -C build .
+pwsh -NoProfile -File .\build-release.ps1
 java -jar jnew.jar --version
 ```
 
 On Linux, from the repository root:
 
 ```sh
-mkdir -p build
-javac --release 17 -d build src/*.java
-jar --create --file jnew.jar --manifest MANIFEST.MF -C build .
+sh ./build-release.sh
 chmod +x jnew
 ./jnew --version
 ```
+
+Do not package a JAR created by manually archiving an existing `build/` directory: it may contain stale classes or test output. The default release packaging workflows independently compile into fresh temporary output and compare the complete entry set and every JAR entry's SHA-256 against that output. Linux prebuilt mode instead checks the supplied JAR's expected SHA-256, complete production class inventory, manifest, and resource contents against a fresh local production build; it then stages the no-follow copy and rechecks its hash and inventory in the final archive. Test classes, missing entries, duplicate or unsafe entries, and unexpected resources fail closed in either mode.
 
 To smoke-test the generated application:
 
@@ -122,7 +120,25 @@ Run the Windows release smoke checks with `pwsh -NoProfile -File .\release-smoke
 
 ## Release packaging
 
-On Windows, run `pwsh -NoProfile -File .\package-release.ps1` to create `dist/jnew-windows.zip`. It contains the JAR, batch launcher, standalone batch installers, and their PowerShell helper. On Linux, run `sh ./package-linux.sh` to create `dist/jnew-linux.tar.gz`; the script sets executable permissions and verifies them in the archive. In WSL, run it from a Linux filesystem checkout (such as `~/src/jnew`) because DrvFs mounts may not preserve POSIX permission bits. Both archives keep the matching launcher and JAR together.
+Build `jnew.jar` once, then run `pwsh -NoProfile -File .\package-release.ps1` on Windows and `sh ./package-linux.sh` on Linux. The default Linux workflow freshly compiles production sources and requires the supplied JAR's complete contents to match; use the same JDK distribution and version as the original build. Different JDK versions can emit different class bytes even with `--release 17`, so a mismatch is rejected.
+
+To package the exact Windows-built production JAR on Linux without recompiling its bytecode, copy that JAR to the Linux checkout and supply its SHA-256 from the trusted Windows build:
+
+```powershell
+(Get-FileHash .\jnew.jar -Algorithm SHA256).Hash
+```
+
+```sh
+sh ./package-linux.sh --prebuilt-jar ../jnew.jar --sha256 "$JNEW_JAR_SHA256"
+```
+
+Set `JNEW_JAR_SHA256` to the hash obtained from Windows and transfer both the JAR and hash over a trusted channel. Prebuilt mode still compiles locally to check the complete production class inventory, rejects test classes, verifies the release manifest and all resources, and checks the supplied hash. It copies the no-follow staged JAR into the archive and verifies the hash and inventory again before publishing. The hash is an integrity pin, not a signature; trust depends on obtaining the expected value independently.
+
+Each archive embeds the staged, verified JAR and rechecks its contents before publication. Windows rejects reparse-point inputs and output paths; Linux rejects symlinked release inputs and a symlinked `dist/` directory, and creates/publishes the archive from within the checked output directory. Failed validation leaves an existing valid archive untouched. The Windows archive contains the JAR, batch launcher, standalone batch installers, and their PowerShell helper. The Linux script sets executable permissions and verifies them in the archive. In WSL, package from a Linux filesystem checkout (such as `~/src/jnew`) because DrvFs mounts may not preserve POSIX permission bits.
+
+The package scripts use path-based filesystem operations for staging and publication; they reject existing symlink/reparse paths and verify the embedded JAR after archive creation, but cannot provide atomic protection against a hostile process that concurrently swaps parent directories during those operations. Avoid concurrent changes to the checkout or `dist/` while packaging.
+
+Run the standalone packaging regressions with `pwsh -NoProfile -File .\tests\PackageReleaseIntegrityRegression.ps1` on Windows and `sh ./tests/package-artifact-integrity-regression.sh` on Linux. They mutate real staged JARs, test prebuilt-JAR hash and path validation plus staging replacement, verify failed packages preserve existing archives, and test unsafe path rejection without running installers.
 
 ## Troubleshooting and safety
 
@@ -131,6 +147,8 @@ On Windows, run `pwsh -NoProfile -File .\package-release.ps1` to create `dist/jn
 - Installers refuse to overwrite files they cannot verify as jnew-owned. If an installed file was edited, the uninstaller preserves it; review the error and remove the file manually only if you recognize it.
 - Windows PATH changes re-read and compare the registry value before writing. The registry interface available to this Java tool has no atomic compare-and-swap, so a separate edit in the very small interval between comparison and write can still race. Failed installs do not roll PATH back; check the current user PATH and remove the jnew entry manually if it remains.
 - Uninstall moves verified files into quarantine and checks them again before deletion. Java's portable filesystem APIs cannot make the final validation and delete conditional on the same file identity, so concurrent changes to the installation directory can still race; avoid editing it while install or uninstall is running.
+- Windows transaction cleanup pins each artifact through a handle, verifies its volume/file identity and hash, then requests deletion through that same handle while denying concurrent write/delete sharing. It checks for a single hard link both when registering and immediately before deletion. If identity is unavailable or validation/deletion fails, the artifact is retained and reported. File identity is first captured after an artifact is created by existing path-based operations such as `File.Replace`; a replacement in that creation-to-registration interval cannot be distinguished if it has identical contents. A concurrent hard-link creation after the final link-count check is also not atomic with deletion. The later verify-to-delete path-replacement window is protected by handle sharing and deletion by handle.
+- Installation, upgrade, and uninstall transactions do not use a durable crash-recovery journal. If the installer or computer terminates unexpectedly during a transaction, recovery artifacts may remain and require manual inspection or recovery; automatic restart recovery is not provided.
 - Linux installation refuses to replace files from a different jnew build; uninstall the existing copy before installing a different release.
 - Linux installers do not edit shell configuration automatically. Add the printed PATH line to the startup file for your shell, then start a new shell.
 

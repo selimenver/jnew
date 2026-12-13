@@ -66,9 +66,188 @@ function Invoke-BatchWithInput([string]$BatchPath, [string]$InputText) {
     return [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($output -join "`n") }
 }
 
+function Remove-TestOwnershipHash {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\jnew', $true)
+    if ($null -eq $key) { return }
+    try { $key.DeleteValue('InstallRecordSha256', $false) } finally { $key.Dispose() }
+}
+
+function New-StandalonePayload([string]$Directory, [string]$JarText, [string]$LauncherText) {
+    New-Item -ItemType Directory -Path $Directory -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $Directory 'jnew.jar'), $JarText, [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $Directory 'jnew.bat'), $LauncherText, [Text.Encoding]::ASCII)
+}
+
+function New-StandaloneFaultHook([string[]]$Points, [string]$MutatePoint = '', [string]$MutateText = '') {
+    $failurePoints = @($Points)
+    $mutationPoint = $MutatePoint
+    $mutationText = $MutateText
+    return {
+        param($Name, $Context)
+        if ($mutationPoint -and $Name -ceq $mutationPoint) {
+            [IO.File]::WriteAllText($Context.Path, $mutationText, [Text.Encoding]::ASCII)
+        }
+        if ($failurePoints -contains $Name) { throw "injected standalone installer failure at $Name" }
+    }.GetNewClosure()
+}
+
+function New-StandaloneLockedReplaceHook([string]$DestinationName, $Holder) {
+    $targetName = $DestinationName
+    $streamHolder = $Holder
+    return {
+        param($Name, $Context)
+        if ($Name -ceq 'before-atomic-file-replace' -and [IO.Path]::GetFileName($Context.Destination) -ceq $targetName) {
+            $streamHolder.Stream = [IO.File]::Open($Context.Destination, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+        }
+    }.GetNewClosure()
+}
+
+function Invoke-StandaloneDirect([string]$Action, [string]$SourceDirectory, [string]$LocalData, $Hook = $null) {
+    $oldLocalData = $env:LOCALAPPDATA
+    $oldHook = $script:InstallerFaultHook
+    $oldConsoleError = [Console]::Error
+    $errorText = [IO.StringWriter]::new()
+    $env:LOCALAPPDATA = $LocalData
+    $script:InstallerFaultHook = $Hook
+    [Console]::SetError($errorText)
+    try {
+        $code = Invoke-JnewInstaller -Action $Action -SourceDirectory $SourceDirectory -Confirmed $true
+    } finally {
+        [Console]::SetError($oldConsoleError)
+        $script:InstallerFaultHook = $oldHook
+        $env:LOCALAPPDATA = $oldLocalData
+    }
+    return [pscustomobject]@{ Code = $code; Text = $errorText.ToString() }
+}
+
+function Get-StandaloneState([string]$LocalData) {
+    $install = Join-Path $LocalData 'jnew'
+    $ownerKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\jnew', $false)
+    try { $ownerHash = if ($null -eq $ownerKey) { $null } else { [string]$ownerKey.GetValue('InstallRecordSha256', $null) } }
+    finally { if ($null -ne $ownerKey) { $ownerKey.Dispose() } }
+    return @{
+        JarHash = if ([IO.File]::Exists((Join-Path $install 'jnew.jar'))) { (Get-FileHash -LiteralPath (Join-Path $install 'jnew.jar') -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
+        LauncherHash = if ([IO.File]::Exists((Join-Path $install 'jnew.bat'))) { (Get-FileHash -LiteralPath (Join-Path $install 'jnew.bat') -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
+        MarkerHash = if ([IO.File]::Exists((Join-Path $install '.jnew-install'))) { (Get-FileHash -LiteralPath (Join-Path $install '.jnew-install') -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
+        OwnerHash = $ownerHash
+        Path = Get-RegistryPathText
+    }
+}
+
+function Start-StandaloneBaseline([string]$LocalData, [string]$OldSource, [string]$PathText) {
+    New-Item -ItemType Directory -Path $LocalData -Force | Out-Null
+    Set-RegistryPath $PathText ([Microsoft.Win32.RegistryValueKind]::String)
+    Remove-TestOwnershipHash
+    $result = Invoke-StandaloneDirect 'install' $OldSource $LocalData
+    if ($result.Code -ne 0) { throw "Could not create standalone transaction fixture: $($result.Text)" }
+    return Get-StandaloneState $LocalData
+}
+
+function Assert-RestoredStandaloneState($Before, [string]$LocalData, [string]$Name) {
+    $after = Get-StandaloneState $LocalData
+    $restored = $after.JarHash -ceq $Before.JarHash -and $after.LauncherHash -ceq $Before.LauncherHash -and $after.MarkerHash -ceq $Before.MarkerHash -and $after.OwnerHash -ceq $Before.OwnerHash -and $after.Path -ceq $Before.Path
+    Assert-InstallCase $Name $restored `
+        "jar=$($after.JarHash) launcher=$($after.LauncherHash) marker=$($after.MarkerHash) owner=$($after.OwnerHash) path=$($after.Path)"
+}
+
+function Invoke-StandaloneTransactionFailureChecks {
+    . (Join-Path $root 'windows-installer.ps1')
+    $fixtureRoot = Join-Path $localRoot 'standalone transaction fixtures'
+    $oldSource = Join-Path $fixtureRoot 'old release'
+    $newSource = Join-Path $fixtureRoot 'new release'
+    New-StandalonePayload $oldSource 'previous standalone payload' "@echo off`r`necho previous`r`n"
+    New-StandalonePayload $newSource 'replacement standalone payload' "@echo off`r`necho replacement`r`n"
+    $cases = @(
+        @{ Name = 'upgrade failure after JAR replacement restores all old files'; Point = 'after-replace:jnew.jar' },
+        @{ Name = 'registry ownership update failure restores files and registry'; Point = 'after-ownership-hash-write' }
+    )
+    foreach ($case in $cases) {
+        $localData = Join-Path $localRoot ('standalone rollback ' + [guid]::NewGuid().ToString('N'))
+        $before = Start-StandaloneBaseline $localData $oldSource 'StandaloneTxKeepA;StandaloneTxKeepB'
+        $hook = New-StandaloneFaultHook @($case.Point)
+        $result = Invoke-StandaloneDirect 'install' $newSource $localData $hook
+        Assert-RestoredStandaloneState $before $localData $case.Name
+        if ($result.Code -eq 0) { throw "Injected upgrade failure was accepted: $($case.Name)" }
+    }
+
+    foreach ($destinationName in @('jnew.bat', '.jnew-install')) {
+        $localData = Join-Path $localRoot ('standalone replacement failure ' + [guid]::NewGuid().ToString('N'))
+        $before = Start-StandaloneBaseline $localData $oldSource 'StandaloneReplaceKeepA;StandaloneReplaceKeepB'
+        $holder = @{ Stream = $null }
+        $lockHook = New-StandaloneLockedReplaceHook $destinationName $holder
+        $result = Invoke-StandaloneDirect 'install' $newSource $localData $lockHook
+        if ($null -ne $holder.Stream) { $holder.Stream.Dispose() }
+        $testName = if ($destinationName -ceq 'jnew.bat') { 'Actual launcher File.Replace failure rolls back the JAR' } else { 'Actual ownership marker File.Replace failure rolls back both payload files' }
+        Assert-RestoredStandaloneState $before $localData $testName
+        if ($result.Code -eq 0) { throw "Actual File.Replace failure was accepted for $destinationName" }
+    }
+
+    $rollbackLocal = Join-Path $localRoot ('standalone rollback failure ' + [guid]::NewGuid().ToString('N'))
+    $rollbackBefore = Start-StandaloneBaseline $rollbackLocal $oldSource 'RollbackKeepA;RollbackKeepB'
+    $rollbackHolder = @{ Stream = $null }
+    $rollbackStreamHolder = $rollbackHolder
+    $rollbackHook = {
+        param($Name, $Context)
+        if ($Name -ceq 'after-replace:jnew.jar') { throw 'injected failure after JAR replacement' }
+        if ($Name -ceq 'before-rollback-restore:jnew.jar') {
+            $rollbackStreamHolder.Stream = [IO.File]::Open($Context.Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+        }
+    }.GetNewClosure()
+    $rollbackResult = Invoke-StandaloneDirect 'install' $newSource $rollbackLocal $rollbackHook
+    if ($null -ne $rollbackHolder.Stream) { $rollbackHolder.Stream.Dispose() }
+    $rollbackInstall = Join-Path $rollbackLocal 'jnew'
+    $rollbackBackup = Get-ChildItem -LiteralPath $rollbackInstall -Filter '.jnew-backup-*-jar' -File | Select-Object -First 1
+    $rollbackBackupVerified = $null -ne $rollbackBackup -and (Get-FileHash -LiteralPath $rollbackBackup.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $rollbackBefore.JarHash
+    Assert-InstallCase 'Rollback failure retains and reports the verified JAR backup' ($rollbackResult.Code -ne 0 -and $rollbackBackupVerified -and $rollbackResult.Text.Contains($rollbackBackup.FullName)) "$($rollbackResult.Text)"
+
+    $pathFailureLocal = Join-Path $localRoot ('standalone uninstall PATH failure ' + [guid]::NewGuid().ToString('N'))
+    $pathBefore = Start-StandaloneBaseline $pathFailureLocal $oldSource 'UninstallPathKeepA;UninstallPathKeepB'
+    $pathHook = New-StandaloneFaultHook @('after-uninstall-path-write')
+    $pathFailure = Invoke-StandaloneDirect 'uninstall' $oldSource $pathFailureLocal $pathHook
+    Assert-RestoredStandaloneState $pathBefore $pathFailureLocal 'Uninstall failure after PATH update restores PATH, registry, and files'
+    if ($pathFailure.Code -eq 0) { throw 'Injected PATH rollback failure was accepted.' }
+
+    $deleteFailureLocal = Join-Path $localRoot ('standalone uninstall delete failure ' + [guid]::NewGuid().ToString('N'))
+    $deleteBefore = Start-StandaloneBaseline $deleteFailureLocal $oldSource 'UninstallDeleteKeepA;UninstallDeleteKeepB'
+    $deleteHook = New-StandaloneFaultHook @('after-delete-quarantine:jnew.jar')
+    $deleteFailure = Invoke-StandaloneDirect 'uninstall' $oldSource $deleteFailureLocal $deleteHook
+    Assert-RestoredStandaloneState $deleteBefore $deleteFailureLocal 'Uninstall deletion failure restores files after an earlier quarantine deletion'
+    if ($deleteFailure.Code -eq 0) { throw 'Injected uninstall deletion failure was accepted.' }
+
+    $modifiedLocal = Join-Path $localRoot ('standalone modified uninstall ' + [guid]::NewGuid().ToString('N'))
+    $modifiedBefore = Start-StandaloneBaseline $modifiedLocal $oldSource 'ModifiedKeepA;ModifiedKeepB'
+    $modifiedJar = Join-Path $modifiedLocal 'jnew\jnew.jar'
+    [IO.File]::WriteAllText($modifiedJar, 'user modification', [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $modifiedLocal 'jnew\user-note.txt'), 'unrelated', [Text.Encoding]::ASCII)
+    $modifiedFailure = Invoke-StandaloneDirect 'uninstall' $oldSource $modifiedLocal
+    $modifiedAfter = Get-StandaloneState $modifiedLocal
+    $modifiedPreserved = $modifiedFailure.Code -ne 0 -and [IO.File]::ReadAllText($modifiedJar) -ceq 'user modification' -and [IO.File]::Exists((Join-Path $modifiedLocal 'jnew\user-note.txt')) -and $modifiedAfter.Path -ceq $modifiedBefore.Path -and $modifiedAfter.OwnerHash -ceq $modifiedBefore.OwnerHash
+    Assert-InstallCase 'Uninstall preserves modified owned and unrelated files without changing PATH or ownership' $modifiedPreserved $modifiedFailure.Text
+
+    $unexpectedLocal = Join-Path $localRoot ('standalone unexpected uninstall ' + [guid]::NewGuid().ToString('N'))
+    $unexpectedBefore = Start-StandaloneBaseline $unexpectedLocal $oldSource 'UnexpectedKeepA;UnexpectedKeepB'
+    $unexpectedHook = New-StandaloneFaultHook @('after-quarantine:jnew.jar') 'after-quarantine:jnew.jar' 'unexpected canonical replacement'
+    $unexpectedFailure = Invoke-StandaloneDirect 'uninstall' $oldSource $unexpectedLocal $unexpectedHook
+    $unexpectedJar = Join-Path $unexpectedLocal 'jnew\jnew.jar'
+    $unexpectedQuarantine = Get-ChildItem -LiteralPath (Join-Path $unexpectedLocal 'jnew') -Filter '.jnew-remove-quarantine-*-jar' -File | Select-Object -First 1
+    $unexpectedPreserved = $null -ne $unexpectedQuarantine -and (Get-FileHash -LiteralPath $unexpectedQuarantine.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $unexpectedBefore.JarHash
+    Assert-InstallCase 'Uninstall preserves an unexpected destination and original quarantine copy' ($unexpectedFailure.Code -ne 0 -and [IO.File]::ReadAllText($unexpectedJar) -ceq 'unexpected canonical replacement' -and $unexpectedPreserved -and $unexpectedFailure.Text.Contains($unexpectedQuarantine.FullName)) $unexpectedFailure.Text
+
+    $repeatLocal = Join-Path $localRoot ('standalone repeated uninstall ' + [guid]::NewGuid().ToString('N'))
+    Start-StandaloneBaseline $repeatLocal $oldSource 'RepeatKeepA;RepeatKeepB' | Out-Null
+    [IO.File]::WriteAllText((Join-Path $repeatLocal 'jnew\user-note.txt'), 'preserve on repeated uninstall', [Text.Encoding]::ASCII)
+    $firstUninstall = Invoke-StandaloneDirect 'uninstall' $oldSource $repeatLocal
+    $secondUninstall = Invoke-StandaloneDirect 'uninstall' $oldSource $repeatLocal
+    Assert-InstallCase 'Repeated standalone uninstall is harmless and preserves unrelated files' ($firstUninstall.Code -eq 0 -and $secondUninstall.Code -eq 0 -and [IO.File]::Exists((Join-Path $repeatLocal 'jnew\user-note.txt'))) "$($firstUninstall.Text) $($secondUninstall.Text)"
+}
+
 try {
     $localRoot = Join-Path ([IO.Path]::GetTempPath()) ('jnew installer tests with spaces-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $localRoot | Out-Null
+    $cleanupRegressionPath = Join-Path $root 'tests\WindowsArtifactCleanupRegression.ps1'
+    $cleanupRegressionOutput = & (Get-Command pwsh.exe -ErrorAction Stop).Source -NoProfile -File $cleanupRegressionPath 2>&1
+    $cleanupRegressionCode = $LASTEXITCODE
+    Assert-InstallCase 'Windows artifact cleanup identity regressions' ($cleanupRegressionCode -eq 0) ($cleanupRegressionOutput -join "`n")
     $env:LOCALAPPDATA = $localRoot
     $installDir = Join-Path $localRoot 'jnew'
     Set-RegistryPath 'InitialIsolatedPathA;InitialIsolatedPathB' ([Microsoft.Win32.RegistryValueKind]::String)
@@ -84,10 +263,15 @@ try {
     Assert-InstallCase 'Registry PATH types, Unicode, empty/missing/long values, normalization, concurrency, process bounds, and installer regressions' ($regressionCode -eq 0) ($regressionOutput -join "`n")
 
     Set-RegistryPath '  KeepEntryA;KeepEntryB  ' ([Microsoft.Win32.RegistryValueKind]::String)
-    $r = Invoke-WithInput $root @('install') "y`n"
+    $savedProcessPath = $env:PATH
+    try {
+        $env:PATH = (Split-Path -Parent $javaPath) + ';' + $env:SystemRoot + '\System32'
+        $r = Invoke-WithInput $root @('install') "y`n"
+        $processPathOmittedInstallDir = -not (($env:PATH -split ';') -contains $installDir)
+    } finally { $env:PATH = $savedProcessPath }
     $registry = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
     try { $actualPath = [string]$registry.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $actualKind = $registry.GetValueKind('Path') } finally { $registry.Dispose() }
-    Assert-InstallCase 'Java install copies files and adds current-user PATH while preserving PATH text and type' ($r.Code -eq 0 -and (Test-Path (Join-Path $installDir 'jnew.jar')) -and (Test-Path (Join-Path $installDir 'jnew.bat')) -and $actualPath -ceq "  KeepEntryA;KeepEntryB  ;$installDir" -and $actualKind -eq [Microsoft.Win32.RegistryValueKind]::String) "$($r.Text) | path=[$actualPath] expected=[  KeepEntryA;KeepEntryB  ;$installDir] kind=$actualKind"
+    Assert-InstallCase 'Java install succeeds with stale process PATH, preserves registry PATH text and reports the running runtime' ($r.Code -eq 0 -and (Test-Path (Join-Path $installDir 'jnew.jar')) -and (Test-Path (Join-Path $installDir 'jnew.bat')) -and $actualPath -ceq "  KeepEntryA;KeepEntryB  ;$installDir" -and $actualKind -eq [Microsoft.Win32.RegistryValueKind]::String -and $processPathOmittedInstallDir -and $r.Text.Contains("which meets jnew's Java 17+ requirement") -and -not $r.Text.Contains('Could not install')) "$($r.Text) | path=[$actualPath] expected=[  KeepEntryA;KeepEntryB  ;$installDir] kind=$actualKind"
 
     $r = Invoke-WithInput $root @('install')
     $registry = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
@@ -140,6 +324,8 @@ try {
     $olderJavaSources = @(Get-ChildItem -LiteralPath $olderSource -Filter '*.java' -Recurse | ForEach-Object { $_.FullName })
     & javac --release 17 -d $olderClasses @olderJavaSources
     if ($LASTEXITCODE -ne 0) { throw 'Could not compile the older-version lifecycle fixture.' }
+    & javac --release 8 -d $olderClasses (Join-Path $root 'launcher-src\RuntimeCheck.java')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the Java 8 bootstrap for the older-version lifecycle fixture.' }
     $olderJar = Join-Path $olderPayload 'jnew.jar'
     & jar --create --file $olderJar --manifest (Join-Path $root 'MANIFEST.MF') -C $olderClasses .
     if ($LASTEXITCODE -ne 0) { throw 'Could not package the older-version lifecycle fixture.' }
@@ -157,6 +343,13 @@ try {
     $upgradeVersion = & $javaPath -jar (Join-Path $upgradeInstall 'jnew.jar') --version 2>&1
     $upgradeVersionText = $upgradeVersion -join "`n"
     Assert-InstallCase 'Newer release upgrades an older owned install and preserves unrelated files' ($r.Code -eq 0 -and $rUpgrade.Code -eq 0 -and $LASTEXITCODE -eq 0 -and $upgradeVersionText -match '(?m)^jnew 1\.1\.0$' -and (Get-Content -LiteralPath (Join-Path $upgradeInstall 'user-note.txt') -Raw).Trim() -eq 'preserve through upgrade' -and (Get-RegistryPathText).Contains($upgradeInstall)) "$($r.Text) $($rUpgrade.Text) $upgradeVersionText"
+    $upgradeRecordPath = Join-Path $upgradeInstall '.jnew-install'
+    $upgradeRecordLines = [IO.File]::ReadAllLines($upgradeRecordPath)
+    $upgradeJarHash = (Get-FileHash -LiteralPath (Join-Path $upgradeInstall 'jnew.jar') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $upgradeMarkerHash = (Get-FileHash -LiteralPath $upgradeRecordPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $ownershipKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\jnew', $false)
+    try { $upgradeRegistryHash = [string]$ownershipKey.GetValue('InstallRecordSha256', '') } finally { $ownershipKey.Dispose() }
+    Assert-InstallCase 'Successful Windows JAR replacement keeps marker and registry ownership hashes consistent' ($upgradeRecordLines[2] -ceq $upgradeJarHash -and $upgradeRegistryHash -ceq $upgradeMarkerHash) "recordJar=$($upgradeRecordLines[2]) actualJar=$upgradeJarHash registry=$upgradeRegistryHash marker=$upgradeMarkerHash"
     $r = Invoke-ArtifactWithInput $jarPath $root $upgradeLocal @('uninstall') "y`n"
     Assert-InstallCase 'Uninstall after upgrade removes jnew files and preserves unrelated content' ($r.Code -eq 0 -and -not (Test-Path (Join-Path $upgradeInstall 'jnew.jar')) -and (Test-Path (Join-Path $upgradeInstall 'user-note.txt')) -and (Get-RegistryPathText) -eq 'UpgradeKeepA;UpgradeKeepB') $r.Text
 
@@ -211,6 +404,7 @@ try {
     $registry = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
     try { $standaloneAfter = [string]$registry.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } finally { $registry.Dispose() }
     Assert-InstallCase 'Standalone Windows uninstaller restores PATH' ($r.Code -eq 0 -and $standaloneAfter -ceq 'StandaloneKeepA;StandaloneKeepB') $r.Text
+    Invoke-StandaloneTransactionFailureChecks
 
     Set-RegistryPath 'CrossInstallerKeepA;CrossInstallerKeepB' ([Microsoft.Win32.RegistryValueKind]::String)
     $r = Invoke-BatchWithInput (Join-Path $root 'install.bat') 'y'

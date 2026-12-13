@@ -1,8 +1,13 @@
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.FileSystemException;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.HexFormat;
@@ -12,12 +17,20 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.jar.JarOutputStream;
 
 /** Focused Windows installer regression checks run by installer-smoke.ps1. */
 public final class InstallationCommandRegressionChecks {
     private InstallationCommandRegressionChecks() { }
 
     public static void main(String[] args) throws Exception {
+        if (args.length > 0 && args[0].equals("symlink-regressions")) {
+            if (args.length != 3) throw new IllegalArgumentException("Expected source and test-root paths.");
+            checkTransactionSymlinkSubstitution(Path.of(args[1]), Path.of(args[2]));
+            return;
+        }
         if (args.length > 0 && args[0].equals("child-sleep")) {
             Thread.sleep(20_000);
             return;
@@ -48,6 +61,8 @@ public final class InstallationCommandRegressionChecks {
         checkPathDuplicates(target);
         checkPathVariables(target);
         checkRecordParsing(target);
+        checkJarReplacementTransactions(source, target.resolveSibling("jar replacement transactions"));
+        checkTransactionSymlinkSubstitution(source, target.resolveSibling("symlink transaction checks"));
         checkOwnershipHashWriteRollback(source, target.resolveSibling("hash failure"));
         checkPartialUninstallRecovery(source, target.resolveSibling("partial uninstall"));
         checkProcessBounds();
@@ -253,21 +268,468 @@ public final class InstallationCommandRegressionChecks {
 
     private static void checkOwnershipHashWriteRollback(Path source, Path target) throws Exception {
         Files.createDirectories(target);
-        WindowsPath.Editor failingEditor = new WindowsPath.Editor() {
-            @Override String readOwnershipHash() { return null; }
-            @Override void writeOwnershipHash(String hash) throws IOException { throw new IOException("injected registry write failure"); }
-            @Override void clearOwnershipHash() { }
+        MemoryOwnershipEditor failingEditor = new MemoryOwnershipEditor() {
+            @Override void writeOwnershipHash(String hash) throws IOException {
+                this.ownershipHash = hash;
+                throw new IOException("injected registry write failure after applying value");
+            }
         };
         try {
             InstallationCommand.installFiles(source, target, "jnew.bat", false, failingEditor);
             throw new AssertionError("Injected ownership hash write failure was ignored.");
         } catch (IOException expected) {
-            if (!expected.getMessage().contains("injected registry write failure")) throw expected;
+            if (!expected.getMessage().contains("injected registry write failure after applying value")) throw expected;
         }
         for (String name : List.of("jnew.jar", "jnew.bat", ".jnew-install")) {
             if (Files.exists(target.resolve(name))) throw new AssertionError("Ownership hash failure left an uninstall-blocking file: " + name);
         }
+        if (failingEditor.ownershipHash != null) throw new AssertionError("A partially applied registry ownership update was not rolled back.");
         Files.delete(target);
+    }
+
+    private static void checkJarReplacementTransactions(Path source, Path root) throws Exception {
+        Files.createDirectories(root);
+        Path oldSource = root.resolve("previous release source");
+        Files.createDirectories(oldSource);
+        writeFixtureJar(oldSource.resolve("jnew.jar"), "previous-payload");
+        Files.copy(source.resolve("jnew.bat"), oldSource.resolve("jnew.bat"));
+        Path newSource = root.resolve("new source with spaces");
+        Files.createDirectories(newSource);
+        writeFixtureJar(newSource.resolve("jnew.jar"), "replacement-payload");
+        Files.copy(source.resolve("jnew.bat"), newSource.resolve("jnew.bat"));
+        try {
+            Path successfulTarget = root.resolve("successful install");
+            Files.createDirectories(successfulTarget);
+            MemoryOwnershipEditor successfulEditor = new MemoryOwnershipEditor();
+            InstallationCommand.installFiles(oldSource, successfulTarget, "jnew.bat", false, successfulEditor);
+            String originalJarHash = sha256(successfulTarget.resolve("jnew.jar"));
+            String originalMarkerHash = sha256(successfulTarget.resolve(".jnew-install"));
+
+            Path backupMismatchTarget = root.resolve("backup mismatch");
+            Files.createDirectories(backupMismatchTarget);
+            MemoryOwnershipEditor backupMismatchEditor = new MemoryOwnershipEditor();
+            InstallationCommand.installFiles(oldSource, backupMismatchTarget, "jnew.bat", false, backupMismatchEditor);
+            String backupMismatchOriginal = sha256(backupMismatchTarget.resolve("jnew.jar"));
+            ByteArrayOutputStream backupMismatchWarning = new ByteArrayOutputStream();
+            PrintStream originalErr = System.err;
+            try {
+                System.setErr(new PrintStream(backupMismatchWarning, true, StandardCharsets.UTF_8));
+                InstallationCommand.installFiles(newSource, backupMismatchTarget, "jnew.bat", false, backupMismatchEditor,
+                        (staged, destination) -> Files.move(staged, destination), new InstallationCommand.InstallCheckpoint() {
+                            @Override public void afterBackupCopy(Path backup) throws java.io.IOException {
+                                if (backup.getFileName().toString().startsWith(".jnew-jar-backup-")) {
+                                    Files.writeString(backup, "corrupt backup");
+                                }
+                            }
+                        });
+                throw new AssertionError("A changed backup was accepted.");
+            } catch (java.io.IOException expected) {
+                if (!expected.getMessage().contains("rollback backup")) throw expected;
+            } finally {
+                System.setErr(originalErr);
+            }
+            if (!sha256(backupMismatchTarget.resolve("jnew.jar")).equals(backupMismatchOriginal)
+                    || !"previous-payload".equals(readFixtureJar(backupMismatchTarget.resolve("jnew.jar")))) {
+                throw new AssertionError("Backup mismatch changed the installed JAR before publication.");
+            }
+            Path corruptBackup = assertHasBackup(backupMismatchTarget, "jnew-jar-backup-");
+            if (!Files.readString(corruptBackup).equals("corrupt backup")
+                    || !backupMismatchWarning.toString(StandardCharsets.UTF_8).contains(corruptBackup.toString())) {
+                throw new AssertionError("Changed backup was deleted or its exact recovery path was not reported: "
+                        + corruptBackup + "; warning=" + backupMismatchWarning.toString(StandardCharsets.UTF_8));
+            }
+
+            Path changedBeforePublishTarget = root.resolve("changed before publish");
+            Files.createDirectories(changedBeforePublishTarget);
+            MemoryOwnershipEditor changedBeforePublishEditor = new MemoryOwnershipEditor();
+            InstallationCommand.installFiles(oldSource, changedBeforePublishTarget, "jnew.bat", false, changedBeforePublishEditor);
+            try {
+                InstallationCommand.installFiles(newSource, changedBeforePublishTarget, "jnew.bat", false, changedBeforePublishEditor,
+                        (staged, destination) -> Files.move(staged, destination), new InstallationCommand.InstallCheckpoint() {
+                            @Override public void beforePublish(Path destination) throws java.io.IOException {
+                                if (destination.getFileName().toString().equals("jnew.jar")) {
+                                    Files.writeString(destination, "user modification");
+                                    throw new java.io.IOException("injected last-moment destination modification");
+                                }
+                            }
+                        });
+                throw new AssertionError("A destination modified before publication was overwritten.");
+            } catch (java.io.IOException expected) {
+                if (!expected.getMessage().contains("injected last-moment")) throw expected;
+            }
+            if (!Files.readString(changedBeforePublishTarget.resolve("jnew.jar")).equals("user modification")) {
+                throw new AssertionError("Recovery overwrote a destination modified immediately before publish.");
+            }
+            assertHasBackup(changedBeforePublishTarget, "jnew-jar-backup-");
+
+            Path displacedTarget = root.resolve("failed mismatched displacement restore");
+            Files.createDirectories(displacedTarget);
+            MemoryOwnershipEditor displacedEditor = new MemoryOwnershipEditor();
+            InstallationCommand.installFiles(oldSource, displacedTarget, "jnew.bat", false, displacedEditor);
+            AtomicInteger displacementCount = new AtomicInteger();
+            IOException displacementFailure;
+            try {
+                InstallationCommand.installFiles(newSource, displacedTarget, "jnew.bat", false, displacedEditor,
+                        (staged, destination) -> Files.move(staged, destination), new InstallationCommand.InstallCheckpoint() {
+                            @Override public void afterDisplacement(Path destination, Path displaced) throws java.io.IOException {
+                                if (destination.getFileName().toString().equals("jnew.jar") && displacementCount.getAndIncrement() == 0) {
+                                    Files.writeString(displaced, "unexpected displaced content");
+                                    Files.writeString(destination, "concurrent destination occupant");
+                                }
+                            }
+                        });
+                throw new AssertionError("A mismatched displaced file was accepted.");
+            } catch (IOException expected) {
+                displacementFailure = expected;
+            }
+            Path preservedDisplaced = assertHasBackup(displacedTarget, "jnew-jar-publish-backup-");
+            Path preservedVerifiedBackup = assertHasBackup(displacedTarget, "jnew-jar-backup-");
+            if (!Files.readString(preservedDisplaced).equals("unexpected displaced content")
+                    || !Files.readString(displacedTarget.resolve("jnew.jar")).equals("concurrent destination occupant")
+                    || !"previous-payload".equals(readFixtureJar(preservedVerifiedBackup))
+                    || !InstallationCommand.describeInstallFailure(displacementFailure).contains(preservedDisplaced.toString())) {
+                throw new AssertionError("Failed displaced-file restoration did not preserve and report every recovery copy.");
+            }
+            for (String prefix : List.of(".jnew-launcher-backup-", ".jnew-record-backup-")) {
+                assertHasNamedPrefix(displacedTarget, prefix);
+            }
+            assertHasStage(displacedTarget, ".jnew-jar-");
+            assertHasStage(displacedTarget, ".jnew-launcher-");
+            assertHasStage(displacedTarget, ".jnew-record-");
+
+            Path moveThenThrowTarget = root.resolve("move then throw");
+            Files.createDirectories(moveThenThrowTarget);
+            MemoryOwnershipEditor moveThenThrowEditor = new MemoryOwnershipEditor();
+            InstallationCommand.installFiles(oldSource, moveThenThrowTarget, "jnew.bat", false, moveThenThrowEditor);
+            AtomicInteger movedThenFailed = new AtomicInteger();
+            InstallationCommand.installFiles(newSource, moveThenThrowTarget, "jnew.bat", false, moveThenThrowEditor,
+                    (staged, destination) -> {
+                        if (staged.getFileName().toString().startsWith(".jnew-jar-")) {
+                            Files.move(staged, destination);
+                            movedThenFailed.incrementAndGet();
+                            throw new FileSystemException(staged.toString(), destination.toString(), "injected exception after publication");
+                        }
+                        Files.move(staged, destination);
+                    });
+            if (movedThenFailed.get() != 1 || !"replacement-payload".equals(readFixtureJar(moveThenThrowTarget.resolve("jnew.jar")))
+                    || !moveThenThrowEditor.ownershipHash.equals(sha256(moveThenThrowTarget.resolve(".jnew-install")))) {
+                throw new AssertionError("A move that completed before throwing was not reconciled as a successful publish.");
+            }
+
+            Path cleanupReplacementTarget = root.resolve("artifact replaced before cleanup");
+            Files.createDirectories(cleanupReplacementTarget);
+            MemoryOwnershipEditor cleanupReplacementEditor = new MemoryOwnershipEditor();
+            InstallationCommand.installFiles(oldSource, cleanupReplacementTarget, "jnew.bat", false, cleanupReplacementEditor);
+            ByteArrayOutputStream cleanupWarning = new ByteArrayOutputStream();
+            PrintStream cleanupOriginalErr = System.err;
+            try {
+                System.setErr(new PrintStream(cleanupWarning, true, StandardCharsets.UTF_8));
+                InstallationCommand.installFiles(newSource, cleanupReplacementTarget, "jnew.bat", false, cleanupReplacementEditor,
+                        (staged, destination) -> Files.move(staged, destination), new InstallationCommand.InstallCheckpoint() {
+                            @Override public void afterCommit(Path[] transactionPaths) throws java.io.IOException {
+                                for (Path artifact : transactionPaths) {
+                                    String name = artifact.getFileName().toString();
+                                    if (name.startsWith(".jnew-jar-backup-") || name.startsWith(".jnew-jar-publish-backup-")) {
+                                        Files.delete(artifact);
+                                        Files.writeString(artifact, "replacement at transaction path");
+                                    }
+                                }
+                            }
+                        });
+            } finally {
+                System.setErr(cleanupOriginalErr);
+            }
+            Path replacedBackup = assertHasBackup(cleanupReplacementTarget, "jnew-jar-backup-");
+            Path replacedQuarantine = assertHasBackup(cleanupReplacementTarget, "jnew-jar-publish-backup-");
+            String cleanupDetails = cleanupWarning.toString(StandardCharsets.UTF_8);
+            if (!Files.readString(replacedBackup).equals("replacement at transaction path")
+                    || !Files.readString(replacedQuarantine).equals("replacement at transaction path")
+                    || !cleanupDetails.contains(replacedBackup.toString()) || !cleanupDetails.contains(replacedQuarantine.toString())
+                    || !"replacement-payload".equals(readFixtureJar(cleanupReplacementTarget.resolve("jnew.jar")))) {
+                throw new AssertionError("Cleanup deleted or failed to report transaction-path replacements.");
+            }
+
+            Path consumedStageTarget = root.resolve("consumed staged file");
+            Files.createDirectories(consumedStageTarget);
+            MemoryOwnershipEditor consumedStageEditor = new MemoryOwnershipEditor();
+            InstallationCommand.installFiles(oldSource, consumedStageTarget, "jnew.bat", false, consumedStageEditor);
+            String consumedOldHash = sha256(consumedStageTarget.resolve("jnew.jar"));
+            try {
+                InstallationCommand.installFiles(newSource, consumedStageTarget, "jnew.bat", false, consumedStageEditor,
+                        (staged, destination) -> {
+                            if (staged.getFileName().toString().startsWith(".jnew-jar-")) {
+                                Files.delete(staged);
+                                Files.writeString(destination, "uncertain consumed-stage state");
+                                throw new FileSystemException(staged.toString(), destination.toString(), "injected consumed-stage failure");
+                            }
+                                Files.move(staged, destination);
+                        });
+                throw new AssertionError("A failed move with consumed staged file was accepted.");
+            } catch (java.io.IOException expected) {
+                if (!InstallationCommand.describeInstallFailure(expected).contains("recovery is uncertain")) {
+                    // The detailed recovery warning is emitted to stderr; retain the causal move error here.
+                    if (expected.getSuppressed().length == 0) throw expected;
+                }
+            }
+            if (!Files.readString(consumedStageTarget.resolve("jnew.jar")).equals("uncertain consumed-stage state")) {
+                throw new AssertionError("Recovery overwrote an unknown destination after the staged file was consumed.");
+            }
+            Path consumedBackup = assertHasBackup(consumedStageTarget, "jnew-jar-backup-");
+            if (!sha256(consumedBackup).equals(consumedOldHash)) throw new AssertionError("Consumed-stage failure did not retain the verified old JAR backup.");
+            AtomicInteger transientAttempts = new AtomicInteger();
+            InstallationCommand.FileReplaceOperation transientOnce = (staged, destination) -> {
+                if (staged.getFileName().toString().startsWith(".jnew-jar-")
+                        && destination.getFileName().toString().equals("jnew.jar")
+                        && transientAttempts.getAndIncrement() == 0) {
+                    throw new FileSystemException(staged.toString(), destination.toString(), "simulated transient sharing failure");
+                }
+                Files.move(staged, destination);
+            };
+            InstallationCommand.installFiles(newSource, successfulTarget, "jnew.bat", false, successfulEditor, transientOnce);
+            InstallationCommand.InstallRecord successfulRecord = InstallationCommand.readRecord(successfulTarget);
+            String installedJarHash = sha256(successfulTarget.resolve("jnew.jar"));
+            String installedMarkerHash = sha256(successfulTarget.resolve(".jnew-install"));
+            if (transientAttempts.get() != 2 || installedJarHash.equals(originalJarHash)
+                    || !successfulRecord.jarHash().equals(installedJarHash)
+                    || !successfulEditor.ownershipHash.equals(installedMarkerHash)
+                    || installedMarkerHash.equals(originalMarkerHash)
+                    || !"replacement-payload".equals(readFixtureJar(successfulTarget.resolve("jnew.jar")))) {
+                throw new AssertionError("Transient JAR replacement did not complete with a consistent ownership record.");
+            }
+
+            Path exhaustedTarget = root.resolve("exhausted retries");
+            Files.createDirectories(exhaustedTarget);
+            MemoryOwnershipEditor exhaustedEditor = new MemoryOwnershipEditor();
+            InstallationCommand.installFiles(oldSource, exhaustedTarget, "jnew.bat", false, exhaustedEditor);
+            String exhaustedJarHash = sha256(exhaustedTarget.resolve("jnew.jar"));
+            String exhaustedMarkerHash = sha256(exhaustedTarget.resolve(".jnew-install"));
+            String exhaustedLauncherHash = sha256(exhaustedTarget.resolve("jnew.bat"));
+            String exhaustedOwnershipHash = exhaustedEditor.ownershipHash;
+            AtomicInteger exhaustedAttempts = new AtomicInteger();
+            InstallationCommand.FileReplaceOperation alwaysTransient = (staged, destination) -> {
+                if (staged.getFileName().toString().startsWith(".jnew-jar-")
+                        && destination.getFileName().toString().equals("jnew.jar")) {
+                    exhaustedAttempts.incrementAndGet();
+                    throw new FileSystemException(staged.toString(), destination.toString(), "simulated persistent sharing failure");
+                }
+                Files.move(staged, destination);
+            };
+            IOException exhaustedFailure;
+            try {
+                InstallationCommand.installFiles(newSource, exhaustedTarget, "jnew.bat", false, exhaustedEditor, alwaysTransient);
+                throw new AssertionError("Persistent replacement failures were ignored.");
+            } catch (IOException expected) {
+                exhaustedFailure = expected;
+            }
+            if (exhaustedAttempts.get() != 3
+                    || !sha256(exhaustedTarget.resolve("jnew.jar")).equals(exhaustedJarHash)
+                    || !"previous-payload".equals(readFixtureJar(exhaustedTarget.resolve("jnew.jar")))
+                    || !sha256(exhaustedTarget.resolve("jnew.bat")).equals(exhaustedLauncherHash)
+                    || !sha256(exhaustedTarget.resolve(".jnew-install")).equals(exhaustedMarkerHash)
+                    || !exhaustedEditor.ownershipHash.equals(exhaustedOwnershipHash)
+                    || !InstallationCommand.describeInstallFailure(exhaustedFailure).contains("simulated persistent sharing failure")) {
+                throw new AssertionError("Exhausted replacement retries did not preserve the original owned installation and diagnostics.");
+            }
+            try (var files = Files.list(exhaustedTarget)) {
+                if (files.anyMatch(path -> isTransactionFile(path.getFileName().toString()))) {
+                    throw new AssertionError("A fully recovered retry failure left unnecessary transaction files.");
+                }
+            }
+
+            Path uncertainTarget = root.resolve("uncertain state");
+            Files.createDirectories(uncertainTarget);
+            MemoryOwnershipEditor uncertainEditor = new MemoryOwnershipEditor();
+            InstallationCommand.installFiles(oldSource, uncertainTarget, "jnew.bat", false, uncertainEditor);
+            String uncertainOldJarHash = sha256(uncertainTarget.resolve("jnew.jar"));
+            String uncertainMarkerHash = sha256(uncertainTarget.resolve(".jnew-install"));
+            AtomicInteger uncertainAttempts = new AtomicInteger();
+            InstallationCommand.FileReplaceOperation uncertainMove = (staged, destination) -> {
+                if (staged.getFileName().toString().startsWith(".jnew-jar-")
+                        && destination.getFileName().toString().equals("jnew.jar")) {
+                    uncertainAttempts.incrementAndGet();
+                    Files.writeString(destination, "unrecognized uncertain destination state");
+                    throw new FileSystemException(staged.toString(), destination.toString(), "simulated uncertain move outcome");
+                }
+                Files.move(staged, destination);
+            };
+            IOException uncertainFailure;
+            try {
+                InstallationCommand.installFiles(newSource, uncertainTarget, "jnew.bat", false, uncertainEditor, uncertainMove);
+                throw new AssertionError("Uncertain replacement state was accepted.");
+            } catch (IOException expected) {
+                uncertainFailure = expected;
+            }
+            Path preservedBackup;
+            try (var files = Files.list(uncertainTarget)) {
+                preservedBackup = files.filter(path -> path.getFileName().toString().startsWith(".jnew-jar-backup-"))
+                        .findFirst().orElseThrow(() -> new AssertionError("Uncertain replacement discarded the only verified JAR backup."));
+            }
+            if (uncertainAttempts.get() != 1 || !sha256(preservedBackup).equals(uncertainOldJarHash)
+                    || !Files.readString(uncertainTarget.resolve("jnew.jar")).equals("unrecognized uncertain destination state")
+                    || !sha256(uncertainTarget.resolve(".jnew-install")).equals(uncertainMarkerHash)
+                    || !uncertainEditor.ownershipHash.equals(uncertainMarkerHash)
+                    || !InstallationCommand.describeInstallFailure(uncertainFailure).contains(preservedBackup.toString())) {
+                throw new AssertionError("Uncertain replacement did not preserve its backup, unrelated destination, and ownership state.");
+            }
+            // Running another install against the same ambiguous state must fail closed and leave recovery material intact.
+            try {
+                InstallationCommand.installFiles(newSource, uncertainTarget, "jnew.bat", false, uncertainEditor);
+                throw new AssertionError("A repeated install accepted an ambiguous ownership state.");
+            } catch (java.io.IOException expected) { /* expected: never auto-adopt an uncertain destination */ }
+            if (!Files.exists(preservedBackup) || !Files.readString(uncertainTarget.resolve("jnew.jar")).equals("unrecognized uncertain destination state")) {
+                throw new AssertionError("A repeated recovery attempt removed a valid backup or changed the unexpected destination.");
+            }
+        } finally {
+            deleteTestTree(root);
+        }
+    }
+
+    private static Path assertHasBackup(Path target, String prefix) throws Exception {
+        try (var files = Files.list(target)) {
+            return files.filter(path -> path.getFileName().toString().startsWith("." + prefix))
+                    .findFirst().orElseThrow(() -> new AssertionError("Expected recovery backup was not retained in " + target));
+        }
+    }
+
+    private static Path assertHasNamedPrefix(Path target, String prefix) throws Exception {
+        try (var files = Files.list(target)) {
+            return files.filter(path -> path.getFileName().toString().startsWith(prefix))
+                    .findFirst().orElseThrow(() -> new AssertionError("Expected recovery artifact was not retained in " + target + ": " + prefix));
+        }
+    }
+
+    private static Path assertHasStage(Path target, String prefix) throws Exception {
+        try (var files = Files.list(target)) {
+            return files.filter(path -> {
+                String name = path.getFileName().toString();
+                return name.startsWith(prefix) && !name.contains("-backup-") && !name.contains("-recovery-");
+            }).findFirst().orElseThrow(() -> new AssertionError("Expected staged artifact was not retained in " + target + ": " + prefix));
+        }
+    }
+
+    private static void assertNoTransactionFiles(Path target, String message) throws Exception {
+        try (var files = Files.list(target)) {
+            if (files.anyMatch(path -> isTransactionFile(path.getFileName().toString()))) throw new AssertionError(message);
+        }
+    }
+
+    private static void checkTransactionSymlinkSubstitution(Path bundledSource, Path root) throws Exception {
+        Files.createDirectories(root);
+        Path sentinel = root.resolve("sentinel payload.jar");
+        Files.copy(bundledSource.resolve("jnew.jar"), sentinel);
+        Path capabilityLink = root.resolve("symlink-capability");
+        try {
+            Files.createSymbolicLink(capabilityLink, sentinel.toAbsolutePath());
+            Files.delete(capabilityLink);
+        } catch (UnsupportedOperationException | IOException | SecurityException unavailable) {
+            System.out.println("SKIP: transaction symlink regressions (symbolic-link creation unavailable)");
+            deleteTestTree(root);
+            return;
+        }
+
+        Path source = root.resolve("source substitution");
+        Files.createDirectories(source);
+        Files.copy(bundledSource.resolve("jnew.jar"), source.resolve("jnew.jar"));
+        Files.copy(bundledSource.resolve("jnew.bat"), source.resolve("jnew.bat"));
+        Path stagedLinkTarget = root.resolve("staged symlink target");
+        Files.createDirectories(stagedLinkTarget);
+        MemoryOwnershipEditor stagedEditor = new MemoryOwnershipEditor();
+        InstallationCommand.installFiles(source, stagedLinkTarget, "jnew.bat", false, stagedEditor);
+        String installedHash = sha256(stagedLinkTarget.resolve("jnew.jar"));
+        try {
+            InstallationCommand.installFiles(source, stagedLinkTarget, "jnew.bat", false, stagedEditor,
+                    (staged, destination) -> Files.move(staged, destination), new InstallationCommand.InstallCheckpoint() {
+                        @Override public void beforeStaging(Path sourceJar, Path sourceLauncher) throws IOException {
+                            Files.delete(sourceJar);
+                            Files.createSymbolicLink(sourceJar, sentinel.toAbsolutePath());
+                        }
+                    });
+            throw new AssertionError("A source symlink substituted after validation was staged and published.");
+        } catch (IOException expected) {
+            if (!Files.isSymbolicLink(source.resolve("jnew.jar"))) throw expected;
+        }
+        if (!sha256(stagedLinkTarget.resolve("jnew.jar")).equals(installedHash)) {
+            throw new AssertionError("Staged symlink substitution changed the installed JAR.");
+        }
+        Path stagedLink = assertHasStage(stagedLinkTarget, ".jnew-jar-");
+        if (!Files.isSymbolicLink(stagedLink) || !Files.exists(sentinel)) {
+            throw new AssertionError("The substituted staged symlink was not preserved as an uncertain artifact.");
+        }
+
+        Path publishedLinkTarget = root.resolve("published symlink target");
+        Files.createDirectories(publishedLinkTarget);
+        MemoryOwnershipEditor publishedEditor = new MemoryOwnershipEditor();
+        InstallationCommand.installFiles(sourceFrom(bundledSource, root.resolve("regular replacement source")),
+                publishedLinkTarget, "jnew.bat", false, publishedEditor);
+        Path regularReplacement = sourceFrom(bundledSource, root.resolve("regular replacement source 2"));
+        IOException publishLinkFailure;
+        try {
+            InstallationCommand.installFiles(regularReplacement, publishedLinkTarget, "jnew.bat", false, publishedEditor,
+                    (staged, destination) -> {
+                        if (staged.getFileName().toString().startsWith(".jnew-jar-")) {
+                            Files.delete(staged);
+                            Files.createSymbolicLink(staged, sentinel.toAbsolutePath());
+                        }
+                        Files.move(staged, destination);
+                    });
+            throw new AssertionError("A symbolic link substituted at publish time was accepted.");
+        } catch (IOException expected) {
+            publishLinkFailure = expected;
+        }
+        if (!Files.isSymbolicLink(publishedLinkTarget.resolve("jnew.jar")) || !Files.exists(sentinel)
+                || !InstallationCommand.describeInstallFailure(publishLinkFailure).contains("jnew.jar")) {
+            throw new AssertionError("Published symlink was not detected, preserved, and reported.");
+        }
+        assertHasBackup(publishedLinkTarget, "jnew-jar-backup-");
+    }
+
+    private static Path sourceFrom(Path bundledSource, Path target) throws IOException {
+        Files.createDirectories(target);
+        Files.copy(bundledSource.resolve("jnew.jar"), target.resolve("jnew.jar"));
+        Files.copy(bundledSource.resolve("jnew.bat"), target.resolve("jnew.bat"));
+        return target;
+    }
+
+    private static void deleteTestTree(Path root) throws IOException {
+        if (!Files.exists(root, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+        try (var paths = Files.walk(root)) {
+            for (Path path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) Files.delete(path);
+        }
+    }
+
+    private static void writeFixtureJar(Path path, String payload) throws IOException {
+        try (OutputStream file = Files.newOutputStream(path); JarOutputStream jar = new JarOutputStream(file)) {
+            jar.putNextEntry(new JarEntry("fixture-payload.txt"));
+            jar.write(payload.getBytes(StandardCharsets.UTF_8));
+            jar.closeEntry();
+        }
+    }
+
+    private static String readFixtureJar(Path path) throws IOException {
+        try (JarFile jar = new JarFile(path.toFile())) {
+            JarEntry entry = jar.getJarEntry("fixture-payload.txt");
+            if (entry == null) throw new IOException("Replacement JAR is missing its payload entry.");
+            try (InputStream input = jar.getInputStream(entry)) {
+                return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+            }
+        }
+    }
+
+    private static boolean isTransactionFile(String name) {
+        return name.startsWith(".jnew-jar-") || name.startsWith(".jnew-launcher-")
+                || name.startsWith(".jnew-record-") || name.startsWith(".jnew-jar-backup-")
+                || name.startsWith(".jnew-launcher-backup-") || name.startsWith(".jnew-record-backup-")
+                || name.startsWith(".jnew-jar-recovery-") || name.startsWith(".jnew-launcher-recovery-")
+                || name.startsWith(".jnew-record-recovery-") || name.startsWith(".jnew-jar-publish-backup-")
+                || name.startsWith(".jnew-launcher-publish-backup-") || name.startsWith(".jnew-record-publish-backup-");
+    }
+
+    private static class MemoryOwnershipEditor extends WindowsPath.Editor {
+        String ownershipHash;
+
+        @Override String readOwnershipHash() { return ownershipHash; }
+        @Override void writeOwnershipHash(String hash) throws IOException { ownershipHash = hash; }
+        @Override void clearOwnershipHash() { ownershipHash = null; }
     }
 
     private static void checkPartialUninstallRecovery(Path source, Path target) throws Exception {

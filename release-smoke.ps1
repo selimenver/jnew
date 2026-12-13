@@ -65,6 +65,38 @@ function Assert-Case([string]$name, [bool]$condition, [string]$details = '') {
 
 try {
     $r = Invoke-Jnew $root @('--version'); Assert-Case 'version' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.1.0'))
+    $modernJarOutput = & $javaPath -jar $jarPath --version 2>&1
+    $modernJarCode = $LASTEXITCODE
+    Assert-Case 'Actual JAR runs on the selected Java 17+ runtime' ($modernJarCode -eq 0 -and ($modernJarOutput -join "`n").Contains('jnew 1.1.0')) ($modernJarOutput -join "`n")
+    $adoptiumRoot = Join-Path $env:ProgramFiles 'Eclipse Adoptium'
+    $java8Executable = $null
+    if (Test-Path -LiteralPath $adoptiumRoot) {
+        $java8Home = Get-ChildItem -LiteralPath $adoptiumRoot -Directory | Where-Object Name -Like 'jre-8*' | Select-Object -First 1 -ExpandProperty FullName
+        if ($java8Home) { $java8Executable = Join-Path $java8Home 'bin\java.exe' }
+    }
+    if ($java8Executable -and (Test-Path -LiteralPath $java8Executable -PathType Leaf)) {
+        $java8Output = & $java8Executable -jar $jarPath --version 2>&1
+        $java8Code = $LASTEXITCODE
+        $java8Text = $java8Output -join "`n"
+        Assert-Case 'Actual JAR gives the Java 17+ diagnostic on Java 8' ($java8Code -ne 0 -and $java8Text.Contains('requires Java 17 or newer') -and $java8Text.Contains('selected runtime is Java 8') -and -not $java8Text.Contains('UnsupportedClassVersionError')) $java8Text
+    } else {
+        $skipped++; Write-Output 'SKIP: Actual JAR on Java 8 (Adoptium Java 8 runtime unavailable)'
+    }
+    $bootstrapFixture = Join-Path $root 'bootstrap-exception-fixture'
+    $bootstrapFixtureClasses = Join-Path $bootstrapFixture 'classes'
+    New-Item -ItemType Directory -Path $bootstrapFixtureClasses -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $bootstrapFixture 'Main.java') 'public final class Main { public static void main(String[] args) { throw new IllegalStateException("bootstrap exception fixture"); } }' -Encoding ascii
+    & javac --release 17 -d $bootstrapFixtureClasses (Join-Path $bootstrapFixture 'Main.java')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the bootstrap exception fixture Main class.' }
+    & javac --release 8 -d $bootstrapFixtureClasses (Join-Path $PSScriptRoot 'launcher-src\RuntimeCheck.java')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compile RuntimeCheck for the exception fixture.' }
+    $bootstrapFixtureJar = Join-Path $bootstrapFixture 'fixture.jar'
+    & jar --create --file $bootstrapFixtureJar --manifest (Join-Path $PSScriptRoot 'MANIFEST.MF') -C $bootstrapFixtureClasses .
+    if ($LASTEXITCODE -ne 0) { throw 'Could not package the bootstrap exception fixture.' }
+    $fixtureOutput = & $javaPath -jar $bootstrapFixtureJar 2>&1
+    $fixtureCode = $LASTEXITCODE
+    $fixtureText = $fixtureOutput -join "`n"
+    Assert-Case 'Bootstrap preserves Main application exceptions' ($fixtureCode -ne 0 -and $fixtureText.Contains('IllegalStateException: bootstrap exception fixture') -and -not $fixtureText.Contains('jnew could not start its application')) $fixtureText
     $r = Invoke-Jnew $root @('-v'); Assert-Case 'version alias' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.1.0'))
     $r = Invoke-Jnew $root @('--help'); Assert-Case 'help' ($r.Code -eq 0 -and $r.Text.Contains('Usage:'))
     $r = Invoke-Jnew $root @(); Assert-Case 'help with no arguments' ($r.Code -eq 0 -and $r.Text.Contains('Usage:'))
@@ -72,12 +104,76 @@ try {
     $r = Invoke-Jnew $root @('uninstall','--help'); Assert-Case 'uninstall command help' ($r.Code -eq 0 -and $r.Text.Contains('Usage: jnew uninstall'))
     $launcherDir = "$root\launcher"; New-Item -ItemType Directory -Path $launcherDir | Out-Null
     Copy-Item "$PSScriptRoot\jnew.bat" "$launcherDir\jnew.bat"; Copy-Item $jarPath "$launcherDir\jnew.jar"
+    $launcherPath = Join-Path $launcherDir 'jnew.bat'
     $savedPath = $env:PATH
+    $savedLauncherJavaHome = $env:JAVA_HOME
     try {
         $env:PATH = "$launcherDir;$savedPath"
+        Remove-Item Env:JAVA_HOME -ErrorAction SilentlyContinue
         $launcher = & cmd.exe /c 'jnew.bat --version' 2>&1; $launcherCode = $LASTEXITCODE
-    } finally { $env:PATH = $savedPath }
+    } finally {
+        $env:PATH = $savedPath
+        if ($null -eq $savedLauncherJavaHome) { Remove-Item Env:JAVA_HOME -ErrorAction SilentlyContinue } else { $env:JAVA_HOME = $savedLauncherJavaHome }
+    }
     Assert-Case 'Windows launcher through PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.0'))
+
+    $java25Home = $null
+    $java8Home = $null
+    if (Test-Path -LiteralPath $adoptiumRoot) {
+        $java25Home = Get-ChildItem -LiteralPath $adoptiumRoot -Directory | Where-Object Name -Like 'jdk-25*' | Select-Object -First 1 -ExpandProperty FullName
+        $java8Home = Get-ChildItem -LiteralPath $adoptiumRoot -Directory | Where-Object Name -Like 'jre-8*' | Select-Object -First 1 -ExpandProperty FullName
+    }
+    if ($java25Home -and $java8Home) {
+        $savedJavaHome = $env:JAVA_HOME
+        $savedPath = $env:PATH
+        try {
+            $env:JAVA_HOME = $java25Home
+            $env:PATH = "$(Join-Path $java8Home 'bin');$savedPath"
+            $launcher = & cmd.exe /d /c ('call "' + $launcherPath + '" --version') 2>&1; $launcherCode = $LASTEXITCODE
+            Assert-Case 'JAVA_HOME Java 25 takes precedence over PATH Java 8' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.0')) ($launcher -join "`n")
+
+            $env:JAVA_HOME = Join-Path $root 'missing JAVA_HOME'
+            $env:PATH = "$(Join-Path $java25Home 'bin');$savedPath"
+            $launcher = & cmd.exe /d /c ('call "' + $launcherPath + '" --version') 2>&1; $launcherCode = $LASTEXITCODE
+            Assert-Case 'Invalid JAVA_HOME falls back to Java on PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.0')) ($launcher -join "`n")
+
+            Remove-Item Env:JAVA_HOME -ErrorAction SilentlyContinue
+            $env:PATH = "$(Join-Path $java25Home 'bin');$savedPath"
+            $launcher = & cmd.exe /d /c ('call "' + $launcherPath + '" --version') 2>&1; $launcherCode = $LASTEXITCODE
+            Assert-Case 'Missing JAVA_HOME falls back to Java on PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.0')) ($launcher -join "`n")
+
+            $env:PATH = "$(Join-Path $java8Home 'bin');$savedPath"
+            $launcher = & cmd.exe /d /c ('call "' + $launcherPath + '" --version') 2>&1; $launcherCode = $LASTEXITCODE
+            Assert-Case 'Older Java receives a clear Java 17 requirement diagnostic' ($launcherCode -ne 0 -and ($launcher -join "`n").Contains('requires Java 17 or newer') -and ($launcher -join "`n").Contains('selected runtime is Java 8')) ($launcher -join "`n")
+
+            $env:JAVA_HOME = $java25Home
+            $forwardCommand = 'call "' + (Join-Path $launcherDir 'jnew.bat') + '" new console -n "bad name & echo JNEW_INJECTION"'
+            $launcher = & cmd.exe /d /c $forwardCommand 2>&1; $launcherCode = $LASTEXITCODE
+            $forwardText = $launcher -join "`n"
+            $injectionLine = @($forwardText -split "`r?`n" | Where-Object { $_ -eq 'JNEW_INJECTION' }).Count -gt 0
+            Assert-Case 'Launcher forwards spaced and special arguments without shell injection' ($launcherCode -ne 0 -and $forwardText.Contains("'bad name & echo JNEW_INJECTION'") -and -not $injectionLine) $forwardText
+
+            $exitProject = Join-Path $root 'LauncherExitProject'
+            $r = Invoke-Jnew $root @('new','console','-n','LauncherExitProject')
+            if ($r.Code -ne 0) { throw "Could not prepare launcher exit-code test: $($r.Text)" }
+            Set-Content -LiteralPath (Join-Path $exitProject 'src\Main.java') 'public class Main { public static void main(String[] args) { System.exit(23); } }' -Encoding ascii
+            Push-Location $exitProject
+            try { $launcher = & cmd.exe /d /c ('call "' + (Join-Path $launcherDir 'jnew.bat') + '" run') 2>&1; $launcherCode = $LASTEXITCODE }
+            finally { Pop-Location }
+            Assert-Case 'Windows launcher propagates the Java application exit code' ($launcherCode -eq 23) ($launcher -join "`n")
+
+            $env:PATH = $env:SystemRoot + '\System32'
+            $env:JAVA_HOME = Join-Path $root 'missing JAVA_HOME'
+            $launcher = & cmd.exe /d /c ('call "' + $launcherPath + '" --version') 2>&1; $launcherCode = $LASTEXITCODE
+            Assert-Case 'Missing Java has an actionable launcher error' ($launcherCode -ne 0 -and ($launcher -join "`n").Contains('Java was not found') -and ($launcher -join "`n").Contains('JAVA_HOME')) ($launcher -join "`n")
+        } finally {
+            if ($null -eq $savedJavaHome) { Remove-Item Env:JAVA_HOME -ErrorAction SilentlyContinue } else { $env:JAVA_HOME = $savedJavaHome }
+            $env:PATH = $savedPath
+        }
+    } else {
+        $skipped += 7
+        Write-Output 'SKIP: Java 25/Java 8 launcher selection and forwarding checks (matching Adoptium runtimes unavailable)'
+    }
     $r = Invoke-Jnew $root @('list'); Assert-Case 'list' ($r.Code -eq 0 -and $r.Text.Contains('console'))
     $r = Invoke-Jnew $root @('new','console','-n','TestConsole'); Assert-Case 'new console' ($r.Code -eq 0 -and (Test-Path "$root\TestConsole\src\Main.java") -and (Test-Path "$root\TestConsole\README.md"))
     $console = "$root\TestConsole"
