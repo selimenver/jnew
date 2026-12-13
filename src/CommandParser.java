@@ -34,6 +34,8 @@ public final class CommandParser {
             case "run" -> run(options);
             case "clean" -> noOptions(command, options, ProjectManager::clean);
             case "info" -> noOptions(command, options, ProjectManager::info);
+            case "install" -> noOptions(command, options, InstallationCommand::install);
+            case "uninstall" -> noOptions(command, options, InstallationCommand::uninstall);
             default -> error("Unknown command '" + command + "'.", "Run 'jnew --help' to see available commands.");
         };
     }
@@ -109,7 +111,7 @@ public final class CommandParser {
 
     private static boolean isHelp(String arg) { return arg.equals("--help") || arg.equals("-h"); }
     private static boolean isVersion(String arg) { return arg.equals("--version") || arg.equals("-v"); }
-    private static boolean knownCommand(String command) { return switch (command) { case "list", "new", "build", "run", "clean", "info" -> true; default -> false; }; }
+    private static boolean knownCommand(String command) { return switch (command) { case "list", "new", "build", "run", "clean", "info", "install", "uninstall" -> true; default -> false; }; }
 
     private static void printCommandHelp(String command) {
         if (knownCommand(command)) System.out.println("Usage: jnew " + commandUsage(command));
@@ -120,7 +122,7 @@ public final class CommandParser {
         return switch (command) {
             case "new" -> "new <console|library> -n <name> [--git]";
             case "run" -> "run [--main <fully-qualified-class>]";
-            case "build", "clean", "info", "list" -> command;
+            case "build", "clean", "info", "list", "install", "uninstall" -> command;
             default -> "--help";
         };
     }
@@ -138,6 +140,8 @@ public final class CommandParser {
                   run [--main <class>]      Build and run a project entry point
                   clean                     Remove generated .class files under ./build
                   info                      Show information about the current project
+                  install                   Install jnew for the current user
+                  uninstall                 Remove the current user's jnew installation
                   --version, -v             Show the version
                   --help, -h                Show this help
                 

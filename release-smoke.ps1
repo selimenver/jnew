@@ -68,6 +68,8 @@ try {
     $r = Invoke-Jnew $root @('-v'); Assert-Case 'version alias' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.1.0'))
     $r = Invoke-Jnew $root @('--help'); Assert-Case 'help' ($r.Code -eq 0 -and $r.Text.Contains('Usage:'))
     $r = Invoke-Jnew $root @(); Assert-Case 'help with no arguments' ($r.Code -eq 0 -and $r.Text.Contains('Usage:'))
+    $r = Invoke-Jnew $root @('install','--help'); Assert-Case 'install command help' ($r.Code -eq 0 -and $r.Text.Contains('Usage: jnew install'))
+    $r = Invoke-Jnew $root @('uninstall','--help'); Assert-Case 'uninstall command help' ($r.Code -eq 0 -and $r.Text.Contains('Usage: jnew uninstall'))
     $launcherDir = "$root\launcher"; New-Item -ItemType Directory -Path $launcherDir | Out-Null
     Copy-Item "$PSScriptRoot\jnew.bat" "$launcherDir\jnew.bat"; Copy-Item $jarPath "$launcherDir\jnew.jar"
     $savedPath = $env:PATH

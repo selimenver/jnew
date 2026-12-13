@@ -5,23 +5,33 @@
 ## Requirements
 
 - Java 17 or newer is required. `java` must be on `PATH` to use either launcher; `javac` must also be on `PATH` for `jnew build` and `jnew run`.
+- Supported operating systems: Windows and Linux.
 
 ## Installation
 
 ### Windows
 
-Place `jnew.jar` and `jnew.bat` in the same directory. Open **Environment Variables** from System Properties, select your user `Path`, choose **Edit**, and add the full directory containing both files. Open a new PowerShell or Command Prompt window and run `jnew --help`. The included `jnew.bat` launcher remains the Windows command entry point. You can also invoke the JAR directly with `java -jar jnew.jar`.
+For a first-time install, extract `jnew-windows.zip`, open the extracted `jnew-windows` folder, and double-click `install.bat`. It installs to `%LOCALAPPDATA%\jnew`, asks before adding that directory to the current user's PATH, and never changes the system PATH. Open a new terminal after installation. `uninstall.bat` removes only unchanged files recorded as jnew-owned and removes the PATH entry only if the installer added it; it asks for confirmation and leaves unrelated files in place. Use the matching Windows release's `uninstall.bat` or JAR to uninstall; payload hashes are checked against that release. Windows installation can upgrade an older owned install, but a newer uninstaller will refuse an older payload rather than weaken that check.
+
+You can also run `java -jar jnew.jar install` or `java -jar jnew.jar uninstall` from a directory containing `jnew.jar` and `jnew.bat`. These commands use the same per-user location and ownership checks.
+
+For manual installation, place `jnew.jar` and `jnew.bat` in one directory and add that directory to your user PATH through Windows Environment Variables. The included batch launcher remains the Windows command entry point. You can invoke the JAR directly with `java -jar jnew.jar`.
 
 ### Linux
 
-Place the `jnew` shell launcher and `jnew.jar` together in a directory, for example `$HOME/.local/bin`. Make the launcher executable and run it:
+For a first-time install, extract `jnew-linux.tar.gz`, enter the included `jnew-linux` directory, then run the standalone installer:
 
 ```sh
-chmod +x "$HOME/.local/bin/jnew"
-"$HOME/.local/bin/jnew" --help
+cd jnew-linux
+chmod +x install.sh
+./install.sh
 ```
 
-Add that directory to your `PATH` if it is not already there, then you can run `jnew --help` from any working directory. Keep `jnew` and `jnew.jar` side by side: the launcher locates the JAR relative to its own location, independent of the current directory. Java 17 or newer must be installed and available as `java` on `PATH`.
+The installer places `jnew` and `jnew.jar` in `~/.local/bin`, makes the launcher executable, and does not edit shell startup files. If the directory is absent from PATH, it prints a line to add manually. For POSIX shells add it to `~/.profile`; Bash users may prefer `~/.bashrc`, and Zsh users `~/.zshrc`. Open a new terminal after changing the shell configuration. Run `./uninstall.sh` from the matching release bundle to remove unchanged jnew-owned files after confirmation. Linux uninstall commands verify installed files against the currently bundled release, so keep the matching release archive if you may need to uninstall an older installation.
+
+You can also invoke `java -jar jnew.jar install` or `java -jar jnew.jar uninstall`; these commands use `~/.local/bin`. The standalone scripts can copy and remove files without Java, but Java 17 or newer is needed to run jnew.
+
+For manual Linux installation, place the `jnew` launcher and `jnew.jar` together in a directory such as `~/.local/bin`, then run `chmod +x ~/.local/bin/jnew`. The launcher finds the JAR relative to itself, regardless of the current working directory.
 
 Example Linux commands:
 
@@ -49,6 +59,8 @@ jnew run
 | `jnew run --main example.app.Main` | Build and run the selected fully qualified class. |
 | `jnew clean` | Remove regular `.class` files under `build`, preserving other files. |
 | `jnew info` | Show project name, type estimate, source count, build path, and buildability. |
+| `jnew install` | Install jnew for the current user. |
+| `jnew uninstall` | Remove jnew-owned installed files after confirmation. |
 
 `jnew run` chooses an entry point in this order: `--main`, `mainClass` in `jnew.json`, then automatic detection of compiled classes. For example:
 
@@ -106,7 +118,21 @@ try { java -jar ..\jnew.jar build; java -jar ..\jnew.jar run }
 finally { Pop-Location }
 ```
 
-Run the Windows release smoke checks with `pwsh -NoProfile -File .\release-smoke.ps1`. On Linux, run the launcher checks with `sh ./linux-launcher-smoke.sh` (the script needs `mktemp`, `cp`, `cmp`, and `grep`).
+Run the Windows release smoke checks with `pwsh -NoProfile -File .\release-smoke.ps1`, followed by the current-user installer checks with `pwsh -NoProfile -File .\installer-smoke.ps1` (they temporarily replace registry PATH and ownership-hash values with isolated test values, then restore the originals). On Linux, run `sh ./linux-launcher-smoke.sh` and `sh ./linux-installer-smoke.sh`; the checks use standard shell utilities including `mktemp`, `cp`, `cmp`, `grep`, `sha256sum`, and `tar`. Current Linux smoke verification for this source tree has been performed in Ubuntu under WSL; a native Linux host run is not claimed here.
+
+## Release packaging
+
+On Windows, run `pwsh -NoProfile -File .\package-release.ps1` to create `dist/jnew-windows.zip`. It contains the JAR, batch launcher, standalone batch installers, and their PowerShell helper. On Linux, run `sh ./package-linux.sh` to create `dist/jnew-linux.tar.gz`; the script sets executable permissions and verifies them in the archive. In WSL, run it from a Linux filesystem checkout (such as `~/src/jnew`) because DrvFs mounts may not preserve POSIX permission bits. Both archives keep the matching launcher and JAR together.
+
+## Troubleshooting and safety
+
+- Installers do not require Java to copy files. Install Java 17 or newer before running jnew; install a JDK if you also need `build` or `run`.
+- If `jnew` is not recognized after installation, open a new terminal. On Linux, verify `~/.local/bin` is in PATH. On Windows, rerun installation and confirm the user PATH prompt, or add `%LOCALAPPDATA%\jnew` to the user PATH manually.
+- Installers refuse to overwrite files they cannot verify as jnew-owned. If an installed file was edited, the uninstaller preserves it; review the error and remove the file manually only if you recognize it.
+- Windows PATH changes re-read and compare the registry value before writing. The registry interface available to this Java tool has no atomic compare-and-swap, so a separate edit in the very small interval between comparison and write can still race. Failed installs do not roll PATH back; check the current user PATH and remove the jnew entry manually if it remains.
+- Uninstall moves verified files into quarantine and checks them again before deletion. Java's portable filesystem APIs cannot make the final validation and delete conditional on the same file identity, so concurrent changes to the installation directory can still race; avoid editing it while install or uninstall is running.
+- Linux installation refuses to replace files from a different jnew build; uninstall the existing copy before installing a different release.
+- Linux installers do not edit shell configuration automatically. Add the printed PATH line to the startup file for your shell, then start a new shell.
 
 ## The Purpose
 
