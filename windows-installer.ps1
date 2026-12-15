@@ -13,7 +13,6 @@ using System;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Runtime.InteropServices.ComTypes;
 
 namespace Jnew {
     public sealed class NativeFileSnapshot {
@@ -34,9 +33,9 @@ namespace Jnew {
         [StructLayout(LayoutKind.Sequential)]
         private struct ByHandleFileInformation {
             public uint FileAttributes;
-            public FILETIME CreationTime;
-            public FILETIME LastAccessTime;
-            public FILETIME LastWriteTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
             public uint VolumeSerialNumber;
             public uint FileSizeHigh;
             public uint FileSizeLow;
@@ -244,14 +243,14 @@ function Open-TransactionArtifact([string]$Path, [bool]$ForDelete) {
     $stream = $null
     try {
         $native = [Jnew.NativeFileIdentity]::GetSnapshot($handle)
-        if (($native.Attributes -band [uint][IO.FileAttributes]::Directory) -ne 0 -or
-                ($native.Attributes -band [uint][IO.FileAttributes]::ReparsePoint) -ne 0) {
+        if (($native.Attributes -band [uint32][IO.FileAttributes]::Directory) -ne 0 -or
+                ($native.Attributes -band [uint32][IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Refusing a non-regular or reparse-point transaction artifact: $Path"
         }
         if ($native.LinkCount -ne 1) { throw "Refusing a transaction artifact with an unexpected hard-link count: $Path" }
         if ($native.Length -gt 134217728) { throw "Transaction artifact exceeds the 128 MiB limit: $Path" }
 
-        $stream = [IO.FileStream]::new($handle, [IO.FileAccess]::Read, 16384, $true)
+        $stream = [IO.FileStream]::new($handle, [IO.FileAccess]::Read, 16384, $false)
         $algorithm = [Security.Cryptography.SHA256]::Create()
         try {
             $contentHash = ([BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-', '').ToLowerInvariant())
