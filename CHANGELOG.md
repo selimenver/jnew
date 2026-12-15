@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1 — 2026-12-15
+
+- Fix Windows installer compatibility with Windows PowerShell 5.1 and PowerShell 7.
+- Correct native file metadata interop and synchronous handle-based cleanup.
+- Require the cleanup race regression to identify `ERROR_SHARING_VIOLATION` specifically.
+
 ## 1.0.1 — 2026-12-12
 
 - Hardened project generation with staging, create-new file writes, and no-replace publication.

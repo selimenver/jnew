@@ -64,10 +64,10 @@ function Assert-Case([string]$name, [bool]$condition, [string]$details = '') {
 }
 
 try {
-    $r = Invoke-Jnew $root @('--version'); Assert-Case 'version' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.1.0'))
+    $r = Invoke-Jnew $root @('--version'); Assert-Case 'version' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.1.1'))
     $modernJarOutput = & $javaPath -jar $jarPath --version 2>&1
     $modernJarCode = $LASTEXITCODE
-    Assert-Case 'Actual JAR runs on the selected Java 17+ runtime' ($modernJarCode -eq 0 -and ($modernJarOutput -join "`n").Contains('jnew 1.1.0')) ($modernJarOutput -join "`n")
+    Assert-Case 'Actual JAR runs on the selected Java 17+ runtime' ($modernJarCode -eq 0 -and ($modernJarOutput -join "`n").Contains('jnew 1.1.1')) ($modernJarOutput -join "`n")
     $adoptiumRoot = Join-Path $env:ProgramFiles 'Eclipse Adoptium'
     $java8Executable = $null
     if (Test-Path -LiteralPath $adoptiumRoot) {
@@ -97,7 +97,7 @@ try {
     $fixtureCode = $LASTEXITCODE
     $fixtureText = $fixtureOutput -join "`n"
     Assert-Case 'Bootstrap preserves Main application exceptions' ($fixtureCode -ne 0 -and $fixtureText.Contains('IllegalStateException: bootstrap exception fixture') -and -not $fixtureText.Contains('jnew could not start its application')) $fixtureText
-    $r = Invoke-Jnew $root @('-v'); Assert-Case 'version alias' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.1.0'))
+    $r = Invoke-Jnew $root @('-v'); Assert-Case 'version alias' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.1.1'))
     $r = Invoke-Jnew $root @('--help'); Assert-Case 'help' ($r.Code -eq 0 -and $r.Text.Contains('Usage:'))
     $r = Invoke-Jnew $root @(); Assert-Case 'help with no arguments' ($r.Code -eq 0 -and $r.Text.Contains('Usage:'))
     $r = Invoke-Jnew $root @('install','--help'); Assert-Case 'install command help' ($r.Code -eq 0 -and $r.Text.Contains('Usage: jnew install'))
@@ -115,7 +115,7 @@ try {
         $env:PATH = $savedPath
         if ($null -eq $savedLauncherJavaHome) { Remove-Item Env:JAVA_HOME -ErrorAction SilentlyContinue } else { $env:JAVA_HOME = $savedLauncherJavaHome }
     }
-    Assert-Case 'Windows launcher through PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.0'))
+    Assert-Case 'Windows launcher through PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.1'))
 
     $java25Home = $null
     $java8Home = $null
@@ -130,17 +130,17 @@ try {
             $env:JAVA_HOME = $java25Home
             $env:PATH = "$(Join-Path $java8Home 'bin');$savedPath"
             $launcher = & cmd.exe /d /c ('call "' + $launcherPath + '" --version') 2>&1; $launcherCode = $LASTEXITCODE
-            Assert-Case 'JAVA_HOME Java 25 takes precedence over PATH Java 8' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.0')) ($launcher -join "`n")
+            Assert-Case 'JAVA_HOME Java 25 takes precedence over PATH Java 8' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.1')) ($launcher -join "`n")
 
             $env:JAVA_HOME = Join-Path $root 'missing JAVA_HOME'
             $env:PATH = "$(Join-Path $java25Home 'bin');$savedPath"
             $launcher = & cmd.exe /d /c ('call "' + $launcherPath + '" --version') 2>&1; $launcherCode = $LASTEXITCODE
-            Assert-Case 'Invalid JAVA_HOME falls back to Java on PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.0')) ($launcher -join "`n")
+            Assert-Case 'Invalid JAVA_HOME falls back to Java on PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.1')) ($launcher -join "`n")
 
             Remove-Item Env:JAVA_HOME -ErrorAction SilentlyContinue
             $env:PATH = "$(Join-Path $java25Home 'bin');$savedPath"
             $launcher = & cmd.exe /d /c ('call "' + $launcherPath + '" --version') 2>&1; $launcherCode = $LASTEXITCODE
-            Assert-Case 'Missing JAVA_HOME falls back to Java on PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.0')) ($launcher -join "`n")
+            Assert-Case 'Missing JAVA_HOME falls back to Java on PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.1')) ($launcher -join "`n")
 
             $env:PATH = "$(Join-Path $java8Home 'bin');$savedPath"
             $launcher = & cmd.exe /d /c ('call "' + $launcherPath + '" --version') 2>&1; $launcherCode = $LASTEXITCODE

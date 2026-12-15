@@ -319,8 +319,8 @@ try {
     Copy-Item -LiteralPath (Join-Path $root 'src') -Destination $olderSource -Recurse
     $olderParser = Join-Path $olderSource 'src\CommandParser.java'
     $olderText = [IO.File]::ReadAllText($olderParser)
-    if (-not $olderText.Contains('"1.1.0"')) { throw 'Could not prepare the older-version lifecycle fixture.' }
-    [IO.File]::WriteAllText($olderParser, $olderText.Replace('"1.1.0"', '"1.0.0"'), [Text.UTF8Encoding]::new($false))
+    if (-not $olderText.Contains('"1.1.1"')) { throw 'Could not prepare the older-version lifecycle fixture.' }
+    [IO.File]::WriteAllText($olderParser, $olderText.Replace('"1.1.1"', '"1.0.0"'), [Text.UTF8Encoding]::new($false))
     $olderJavaSources = @(Get-ChildItem -LiteralPath $olderSource -Filter '*.java' -Recurse | ForEach-Object { $_.FullName })
     & javac --release 17 -d $olderClasses @olderJavaSources
     if ($LASTEXITCODE -ne 0) { throw 'Could not compile the older-version lifecycle fixture.' }
