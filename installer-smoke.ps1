@@ -342,7 +342,7 @@ try {
     $rUpgrade = Invoke-ArtifactWithInput $jarPath $root $upgradeLocal @('install')
     $upgradeVersion = & $javaPath -jar (Join-Path $upgradeInstall 'jnew.jar') --version 2>&1
     $upgradeVersionText = $upgradeVersion -join "`n"
-    Assert-InstallCase 'Newer release upgrades an older owned install and preserves unrelated files' ($r.Code -eq 0 -and $rUpgrade.Code -eq 0 -and $LASTEXITCODE -eq 0 -and $upgradeVersionText -match '(?m)^jnew 1\.1\.0$' -and (Get-Content -LiteralPath (Join-Path $upgradeInstall 'user-note.txt') -Raw).Trim() -eq 'preserve through upgrade' -and (Get-RegistryPathText).Contains($upgradeInstall)) "$($r.Text) $($rUpgrade.Text) $upgradeVersionText"
+    Assert-InstallCase 'Newer release upgrades an older owned install and preserves unrelated files' ($r.Code -eq 0 -and $rUpgrade.Code -eq 0 -and $LASTEXITCODE -eq 0 -and $upgradeVersionText -match '(?m)^jnew 1\.1\.1$' -and (Get-Content -LiteralPath (Join-Path $upgradeInstall 'user-note.txt') -Raw).Trim() -eq 'preserve through upgrade' -and (Get-RegistryPathText).Contains($upgradeInstall)) "$($r.Text) $($rUpgrade.Text) $upgradeVersionText"
     $upgradeRecordPath = Join-Path $upgradeInstall '.jnew-install'
     $upgradeRecordLines = [IO.File]::ReadAllLines($upgradeRecordPath)
     $upgradeJarHash = (Get-FileHash -LiteralPath (Join-Path $upgradeInstall 'jnew.jar') -Algorithm SHA256).Hash.ToLowerInvariant()
