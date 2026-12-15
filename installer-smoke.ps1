@@ -23,6 +23,17 @@ function Assert-InstallCase([string]$Name, [bool]$Condition, [string]$Details = 
     Write-Output "PASS: $Name"
 }
 
+function Invoke-NativeTool([string]$Command, [string[]]$Arguments, [AllowNull()][string]$InputText = $null) {
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        if ($null -eq $InputText) { $output = & $Command @Arguments 2>&1 }
+        else { $output = $InputText | & $Command @Arguments 2>&1 }
+        $exitCode = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $previousPreference }
+    return [pscustomobject]@{ ExitCode = $exitCode; Output = $output }
+}
+
 function Set-RegistryPath([string]$Value, $Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString) {
     $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
     try { $key.SetValue('Path', $Value, $Kind) } finally { $key.Dispose() }
@@ -36,8 +47,8 @@ function Set-InstallOwnershipHash([string]$Value) {
 function Invoke-WithInput([string]$Directory, [string[]]$Arguments, [string]$InputText = '') {
     Push-Location $Directory
     try {
-        $output = $InputText | & $script:javaPath -jar $script:jarPath @Arguments 2>&1
-        return [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($output -join "`n") }
+        $result = Invoke-NativeTool $script:javaPath (@('-jar', $script:jarPath) + $Arguments) $InputText
+        return [pscustomobject]@{ Code = $result.ExitCode; Text = ($result.Output -join "`n") }
     } finally { Pop-Location }
 }
 
@@ -46,8 +57,8 @@ function Invoke-ArtifactWithInput([string]$ArtifactJar, [string]$Directory, [str
     $env:LOCALAPPDATA = $LocalData
     Push-Location $Directory
     try {
-        $output = $InputText | & $script:javaPath -jar $ArtifactJar @Arguments 2>&1
-        return [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($output -join "`n") }
+        $result = Invoke-NativeTool $script:javaPath (@('-jar', $ArtifactJar) + $Arguments) $InputText
+        return [pscustomobject]@{ Code = $result.ExitCode; Text = ($result.Output -join "`n") }
     } finally {
         Pop-Location
         $env:LOCALAPPDATA = $previousLocalData
@@ -62,8 +73,8 @@ function Get-RegistryPathText {
 
 function Invoke-BatchWithInput([string]$BatchPath, [string]$InputText) {
     $cmdLine = 'echo ' + $InputText + '|call "' + $BatchPath + '"'
-    $output = & cmd.exe /d /s /c $cmdLine 2>&1
-    return [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($output -join "`n") }
+    $result = Invoke-NativeTool 'cmd.exe' @('/d', '/s', '/c', $cmdLine)
+    return [pscustomobject]@{ Code = $result.ExitCode; Text = ($result.Output -join "`n") }
 }
 
 function Remove-TestOwnershipHash {
@@ -102,7 +113,19 @@ function New-StandaloneLockedReplaceHook([string]$DestinationName, $Holder) {
     }.GetNewClosure()
 }
 
-function Invoke-StandaloneDirect([string]$Action, [string]$SourceDirectory, [string]$LocalData, $Hook = $null) {
+function New-StandaloneRollbackLockHook($Holder) {
+    $streamHolder = $Holder
+    return {
+        param($Name, $Context)
+        if ($Name -ceq 'after-replace:jnew.jar') { throw 'injected failure after JAR replacement' }
+        if ($Name -ceq 'before-rollback-restore:jnew.jar') {
+            $streamHolder.Stream = [IO.File]::Open($Context.Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+        }
+    }.GetNewClosure()
+}
+
+function Invoke-StandaloneDirect([string]$Action, [string]$SourceDirectory, [string]$LocalData, $Hook = $null,
+        [string]$ExpectedJarSha256 = '', [string]$ExpectedLauncherSha256 = '') {
     $oldLocalData = $env:LOCALAPPDATA
     $oldHook = $script:InstallerFaultHook
     $oldConsoleError = [Console]::Error
@@ -111,13 +134,41 @@ function Invoke-StandaloneDirect([string]$Action, [string]$SourceDirectory, [str
     $script:InstallerFaultHook = $Hook
     [Console]::SetError($errorText)
     try {
-        $code = Invoke-JnewInstaller -Action $Action -SourceDirectory $SourceDirectory -Confirmed $true
+        $code = Invoke-JnewInstaller -Action $Action -SourceDirectory $SourceDirectory -Confirmed $true `
+            -ExpectedJarSha256 $ExpectedJarSha256 -ExpectedLauncherSha256 $ExpectedLauncherSha256
     } finally {
         [Console]::SetError($oldConsoleError)
         $script:InstallerFaultHook = $oldHook
         $env:LOCALAPPDATA = $oldLocalData
     }
     return [pscustomobject]@{ Code = $code; Text = $errorText.ToString() }
+}
+
+function Invoke-StandaloneCrash([string]$Action, [string]$SourceDirectory, [string]$LocalData, [string]$Checkpoint) {
+    $scriptPath = Join-Path $script:root 'windows-installer.ps1'
+    $childScript = ". '$scriptPath'; `$script:InstallerFaultHook = { param(`$Name, `$Context) if (`$Name -ceq '$Checkpoint') { [Environment]::Exit(73) } }; Invoke-JnewInstaller -Action '$Action' -SourceDirectory '$SourceDirectory' -Confirmed `$true"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childScript))
+    $powershell51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $previousLocalData = $env:LOCALAPPDATA
+    $env:LOCALAPPDATA = $LocalData
+    $process = [Diagnostics.Process]::new()
+    try {
+        $process.StartInfo = [Diagnostics.ProcessStartInfo]::new()
+        $process.StartInfo.FileName = $powershell51
+        $process.StartInfo.Arguments = '-NoProfile -EncodedCommand ' + $encoded
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        [void]$process.Start()
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $text = $stdoutTask.GetAwaiter().GetResult() + $stderrTask.GetAwaiter().GetResult()
+        return [pscustomobject]@{ Code = $process.ExitCode; Text = $text }
+    } finally {
+        $process.Dispose()
+        $env:LOCALAPPDATA = $previousLocalData
+    }
 }
 
 function Get-StandaloneState([string]$LocalData) {
@@ -131,6 +182,120 @@ function Get-StandaloneState([string]$LocalData) {
         MarkerHash = if ([IO.File]::Exists((Join-Path $install '.jnew-install'))) { (Get-FileHash -LiteralPath (Join-Path $install '.jnew-install') -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
         OwnerHash = $ownerHash
         Path = Get-RegistryPathText
+    }
+}
+
+function Get-RegistryValueSnapshot([string]$SubKeyPath, [string]$ValueName) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($SubKeyPath, $false)
+    if ($null -eq $key) {
+        return @{ KeyExists = $false; ValueExists = $false; Value = $null; Kind = $null }
+    }
+    try {
+        $valueExists = $key.GetValueNames() -contains $ValueName
+        return @{
+            KeyExists = $true
+            ValueExists = $valueExists
+            Value = if ($valueExists) { $key.GetValue($ValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } else { $null }
+            Kind = if ($valueExists) { $key.GetValueKind($ValueName) } else { $null }
+        }
+    } finally { $key.Dispose() }
+}
+
+function Restore-RegistryValueSnapshot([string]$SubKeyPath, [string]$ValueName, $Snapshot) {
+    if ($Snapshot.KeyExists) {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($SubKeyPath)
+        try {
+            if ($Snapshot.ValueExists) { $key.SetValue($ValueName, $Snapshot.Value, $Snapshot.Kind) }
+            else { $key.DeleteValue($ValueName, $false) }
+        } finally { $key.Dispose() }
+        return
+    }
+
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($SubKeyPath, $true)
+    if ($null -eq $key) { return }
+    try {
+        $key.DeleteValue($ValueName, $false)
+        $removeKey = $key.GetValueNames().Count -eq 0 -and $key.GetSubKeyNames().Count -eq 0
+    } finally { $key.Dispose() }
+    if ($removeKey) { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($SubKeyPath, $false) }
+}
+
+function Test-RegistryValueSnapshotEqual($Left, $Right) {
+    return $Left.KeyExists -eq $Right.KeyExists -and $Left.ValueExists -eq $Right.ValueExists -and
+        $Left.Kind -eq $Right.Kind -and $Left.Value -ceq $Right.Value
+}
+
+function Get-StandaloneDirectorySnapshot([string]$Directory) {
+    $rows = [Collections.Generic.List[string]]::new()
+    foreach ($entry in @(Get-ChildItem -LiteralPath $Directory -Force -Recurse -ErrorAction Stop)) {
+        $relativePath = $entry.FullName.Substring($Directory.Length + 1)
+        $attributes = [IO.File]::GetAttributes($entry.FullName)
+        $row = "$relativePath|$([int]$attributes)"
+        if (($attributes -band [IO.FileAttributes]::Directory) -eq 0 -and
+                ($attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+            $row += '|' + [Convert]::ToBase64String([IO.File]::ReadAllBytes($entry.FullName))
+        }
+        $rows.Add($row)
+    }
+    $sortedRows = $rows.ToArray()
+    [Array]::Sort($sortedRows, [StringComparer]::Ordinal)
+    return [string]::Join("`n", $sortedRows)
+}
+
+function Get-DifferentSha256([string]$Hash) {
+    $first = if ($Hash.Substring(0, 1) -ceq '0') { '1' } else { '0' }
+    return $first + $Hash.Substring(1)
+}
+
+function Invoke-RecoveryPinValidationChecks([string]$SourceDirectory, [string]$LocalRoot) {
+    $jarHash = (Get-FileHash -LiteralPath (Join-Path $SourceDirectory 'jnew.jar') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $launcherHash = (Get-FileHash -LiteralPath (Join-Path $SourceDirectory 'jnew.bat') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $cases = @(
+        @{ Name = 'malformed expected JAR SHA-256'; JarHash = 'not-a-sha256'; LauncherHash = $launcherHash },
+        @{ Name = 'malformed expected launcher SHA-256'; JarHash = $jarHash; LauncherHash = ('Z' * 64) },
+        @{ Name = 'incorrect but well-formed JAR SHA-256'; JarHash = (Get-DifferentSha256 $jarHash); LauncherHash = $launcherHash },
+        @{ Name = 'incorrect but well-formed launcher SHA-256'; JarHash = $jarHash; LauncherHash = (Get-DifferentSha256 $launcherHash) }
+    )
+
+    foreach ($case in $cases) {
+        $fixtureLocal = Join-Path $LocalRoot ('standalone pin validation ' + [guid]::NewGuid().ToString('N'))
+        $savedPath = Get-RegistryValueSnapshot 'Environment' 'Path'
+        $savedOwner = Get-RegistryValueSnapshot 'Software\jnew' 'InstallRecordSha256'
+        $savedLocalAppData = $env:LOCALAPPDATA
+        try {
+            $before = Start-StandaloneBaseline $fixtureLocal $SourceDirectory 'PinValidationKeepA;PinValidationKeepB'
+            $installDirectory = Join-Path $fixtureLocal 'jnew'
+            $jarPath = Join-Path $installDirectory 'jnew.jar'
+            $launcherPath = Join-Path $installDirectory 'jnew.bat'
+            $markerPath = Join-Path $installDirectory '.jnew-install'
+            $jarBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($jarPath))
+            $launcherBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($launcherPath))
+            $markerBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($markerPath))
+            $treeSnapshot = Get-StandaloneDirectorySnapshot $installDirectory
+            $pathSnapshot = Get-RegistryValueSnapshot 'Environment' 'Path'
+            $ownerSnapshot = Get-RegistryValueSnapshot 'Software\jnew' 'InstallRecordSha256'
+
+            $result = Invoke-StandaloneDirect 'recover' $SourceDirectory $fixtureLocal $null $case.JarHash $case.LauncherHash
+
+            $pathAfter = Get-RegistryValueSnapshot 'Environment' 'Path'
+            $ownerAfter = Get-RegistryValueSnapshot 'Software\jnew' 'InstallRecordSha256'
+            $filesUnchanged = [Convert]::ToBase64String([IO.File]::ReadAllBytes($jarPath)) -ceq $jarBytes -and
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($launcherPath)) -ceq $launcherBytes -and
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($markerPath)) -ceq $markerBytes
+            $treeUnchanged = (Get-StandaloneDirectorySnapshot $installDirectory) -ceq $treeSnapshot
+            $stateAfter = Get-StandaloneState $fixtureLocal
+            $unchanged = $result.Code -ne 0 -and $filesUnchanged -and
+                (Test-RegistryValueSnapshotEqual $pathSnapshot $pathAfter) -and
+                (Test-RegistryValueSnapshotEqual $ownerSnapshot $ownerAfter) -and
+                $stateAfter.Path -ceq $before.Path -and $stateAfter.OwnerHash -ceq $before.OwnerHash -and
+                $treeUnchanged
+            Assert-InstallCase "Recovery rejects $($case.Name) without changing payloads, marker, ownership, PATH, or transaction artifacts" `
+                $unchanged "$($result.Text) filesUnchanged=$filesUnchanged treeUnchanged=$treeUnchanged"
+        } finally {
+            Restore-RegistryValueSnapshot 'Environment' 'Path' $savedPath
+            Restore-RegistryValueSnapshot 'Software\jnew' 'InstallRecordSha256' $savedOwner
+            $env:LOCALAPPDATA = $savedLocalAppData
+        }
     }
 }
 
@@ -157,6 +322,7 @@ function Invoke-StandaloneTransactionFailureChecks {
     $newSource = Join-Path $fixtureRoot 'new release'
     New-StandalonePayload $oldSource 'previous standalone payload' "@echo off`r`necho previous`r`n"
     New-StandalonePayload $newSource 'replacement standalone payload' "@echo off`r`necho replacement`r`n"
+    Invoke-RecoveryPinValidationChecks $oldSource $localRoot
     $cases = @(
         @{ Name = 'upgrade failure after JAR replacement restores all old files'; Point = 'after-replace:jnew.jar' },
         @{ Name = 'registry ownership update failure restores files and registry'; Point = 'after-ownership-hash-write' }
@@ -185,20 +351,151 @@ function Invoke-StandaloneTransactionFailureChecks {
     $rollbackLocal = Join-Path $localRoot ('standalone rollback failure ' + [guid]::NewGuid().ToString('N'))
     $rollbackBefore = Start-StandaloneBaseline $rollbackLocal $oldSource 'RollbackKeepA;RollbackKeepB'
     $rollbackHolder = @{ Stream = $null }
-    $rollbackStreamHolder = $rollbackHolder
-    $rollbackHook = {
-        param($Name, $Context)
-        if ($Name -ceq 'after-replace:jnew.jar') { throw 'injected failure after JAR replacement' }
-        if ($Name -ceq 'before-rollback-restore:jnew.jar') {
-            $rollbackStreamHolder.Stream = [IO.File]::Open($Context.Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
-        }
-    }.GetNewClosure()
+    $rollbackHook = New-StandaloneRollbackLockHook $rollbackHolder
     $rollbackResult = Invoke-StandaloneDirect 'install' $newSource $rollbackLocal $rollbackHook
     if ($null -ne $rollbackHolder.Stream) { $rollbackHolder.Stream.Dispose() }
     $rollbackInstall = Join-Path $rollbackLocal 'jnew'
     $rollbackBackup = Get-ChildItem -LiteralPath $rollbackInstall -Filter '.jnew-backup-*-jar' -File | Select-Object -First 1
     $rollbackBackupVerified = $null -ne $rollbackBackup -and (Get-FileHash -LiteralPath $rollbackBackup.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $rollbackBefore.JarHash
     Assert-InstallCase 'Rollback failure retains and reports the verified JAR backup' ($rollbackResult.Code -ne 0 -and $rollbackBackupVerified -and $rollbackResult.Text.Contains($rollbackBackup.FullName)) "$($rollbackResult.Text)"
+
+    $markerRollbackLocal = Join-Path $localRoot ('standalone marker rollback failure ' + [guid]::NewGuid().ToString('N'))
+    $markerRollbackBefore = Start-StandaloneBaseline $markerRollbackLocal $oldSource 'MarkerRollbackKeepA;MarkerRollbackKeepB'
+    $markerRollbackHook = New-StandaloneFaultHook @('after-ownership-hash-write', 'before-rollback-restore:.jnew-install')
+    $markerRollbackResult = Invoke-StandaloneDirect 'install' $newSource $markerRollbackLocal $markerRollbackHook
+    $markerRollbackDir = Join-Path $markerRollbackLocal 'jnew'
+    $markerRollbackBackup = Get-ChildItem -LiteralPath $markerRollbackDir -Filter '.jnew-backup-*-marker' -File | Select-Object -First 1
+    $markerRollbackBackupValid = $null -ne $markerRollbackBackup -and
+        (Get-FileHash -LiteralPath $markerRollbackBackup.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $markerRollbackBefore.MarkerHash
+    $markerRollbackAfter = Get-StandaloneState $markerRollbackLocal
+    Assert-InstallCase 'Failed marker rollback preserves the old marker backup and independent registry rollback' `
+        ($markerRollbackResult.Code -ne 0 -and $markerRollbackBackupValid -and
+            $markerRollbackAfter.OwnerHash -ceq $markerRollbackBefore.OwnerHash -and
+            $markerRollbackAfter.JarHash -ceq $markerRollbackBefore.JarHash -and
+            $markerRollbackAfter.LauncherHash -ceq $markerRollbackBefore.LauncherHash -and
+            $markerRollbackResult.Text.Contains($markerRollbackBackup.FullName)) $markerRollbackResult.Text
+    $markerRollbackRecovery = Invoke-StandaloneDirect 'recover' $oldSource $markerRollbackLocal $null `
+        (Get-FileHash -LiteralPath (Join-Path $oldSource 'jnew.jar') -Algorithm SHA256).Hash.ToLowerInvariant() `
+        (Get-FileHash -LiteralPath (Join-Path $oldSource 'jnew.bat') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $markerRollbackRecoveredState = Get-StandaloneState $markerRollbackLocal
+    Assert-InstallCase 'Pinned recovery repairs failed marker restoration without trusting the failed-upgrade marker' `
+        ($markerRollbackRecovery.Code -eq 0 -and $markerRollbackRecoveredState.MarkerHash -ceq $markerRollbackRecoveredState.OwnerHash -and
+            $markerRollbackRecoveredState.JarHash -ceq $markerRollbackBefore.JarHash -and
+            $markerRollbackRecoveredState.LauncherHash -ceq $markerRollbackBefore.LauncherHash) $markerRollbackRecovery.Text
+
+    $registryRollbackLocal = Join-Path $localRoot ('standalone registry rollback failure ' + [guid]::NewGuid().ToString('N'))
+    $registryRollbackBefore = Start-StandaloneBaseline $registryRollbackLocal $oldSource 'RegistryRollbackKeepA;RegistryRollbackKeepB'
+    $registryRollbackHook = New-StandaloneFaultHook @('after-ownership-hash-write', 'before-ownership-rollback')
+    $registryRollbackResult = Invoke-StandaloneDirect 'install' $newSource $registryRollbackLocal $registryRollbackHook
+    $registryRollbackAfter = Get-StandaloneState $registryRollbackLocal
+    Assert-InstallCase 'Failed registry rollback preserves the restored marker and payload evidence' `
+        ($registryRollbackResult.Code -ne 0 -and
+            $registryRollbackAfter.MarkerHash -ceq $registryRollbackBefore.MarkerHash -and
+            $registryRollbackAfter.JarHash -ceq $registryRollbackBefore.JarHash -and
+            $registryRollbackAfter.LauncherHash -ceq $registryRollbackBefore.LauncherHash -and
+            $registryRollbackAfter.OwnerHash -cne $registryRollbackBefore.OwnerHash -and
+            @(Get-ChildItem -LiteralPath (Join-Path $registryRollbackLocal 'jnew') -Directory -Filter '.jnew-stage-*').Count -gt 0) $registryRollbackResult.Text
+    $registryRollbackRecovery = Invoke-StandaloneDirect 'recover' $oldSource $registryRollbackLocal $null `
+        (Get-FileHash -LiteralPath (Join-Path $oldSource 'jnew.jar') -Algorithm SHA256).Hash.ToLowerInvariant() `
+        (Get-FileHash -LiteralPath (Join-Path $oldSource 'jnew.bat') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $registryRollbackRecoveredState = Get-StandaloneState $registryRollbackLocal
+    Assert-InstallCase 'Pinned recovery repairs failed registry restoration after verifying the prior payload' `
+        ($registryRollbackRecovery.Code -eq 0 -and $registryRollbackRecoveredState.MarkerHash -ceq $registryRollbackRecoveredState.OwnerHash -and
+            $registryRollbackRecoveredState.JarHash -ceq $registryRollbackBefore.JarHash -and
+            $registryRollbackRecoveredState.LauncherHash -ceq $registryRollbackBefore.LauncherHash) $registryRollbackRecovery.Text
+
+    $crashLocal = Join-Path $localRoot ('standalone crash after marker ' + [guid]::NewGuid().ToString('N'))
+    $crashBefore = Start-StandaloneBaseline $crashLocal $oldSource 'MarkerCrashKeepA;MarkerCrashKeepB'
+    $markerCrash = Invoke-StandaloneCrash 'install' $newSource $crashLocal 'after-marker-publication'
+    $markerCrashState = Get-StandaloneState $crashLocal
+    Assert-InstallCase 'A process exit immediately after marker publication leaves a recoverable ownership mismatch' `
+        ($markerCrash.Code -eq 73 -and $markerCrashState.MarkerHash -cne $crashBefore.MarkerHash -and
+            $markerCrashState.OwnerHash -ceq $crashBefore.OwnerHash -and
+            $markerCrashState.JarHash -ceq (Get-FileHash -LiteralPath (Join-Path $newSource 'jnew.jar') -Algorithm SHA256).Hash.ToLowerInvariant()) $markerCrash.Text
+    $releaseJarHash = (Get-FileHash -LiteralPath (Join-Path $newSource 'jnew.jar') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $releaseLauncherHash = (Get-FileHash -LiteralPath (Join-Path $newSource 'jnew.bat') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $pathBeforeRecovery = $markerCrashState.Path
+    $markerRecovery = Invoke-StandaloneDirect 'recover' $newSource $crashLocal $null $releaseJarHash $releaseLauncherHash
+    $markerRecoveredState = Get-StandaloneState $crashLocal
+    $markerRecoveredRecord = [IO.File]::ReadAllLines((Join-Path $crashLocal 'jnew\.jnew-install'))
+    Assert-InstallCase 'Pinned recovery repairs interrupted marker publication without trusting PATH metadata' `
+        ($markerRecovery.Code -eq 0 -and $markerRecoveredState.MarkerHash -ceq $markerRecoveredState.OwnerHash -and
+            $markerRecoveredRecord[4] -ceq 'false' -and $markerRecoveredState.Path -ceq $pathBeforeRecovery -and
+            $markerRecoveredState.JarHash -ceq $releaseJarHash -and $markerRecoveredState.LauncherHash -ceq $releaseLauncherHash) $markerRecovery.Text
+    $upgradedAfterRecovery = Invoke-StandaloneDirect 'install' $newSource $crashLocal
+    Assert-InstallCase 'Normal upgrade succeeds after explicit crash recovery' ($upgradedAfterRecovery.Code -eq 0) $upgradedAfterRecovery.Text
+
+    $missingHashLocal = Join-Path $localRoot ('standalone recovery missing registry hash ' + [guid]::NewGuid().ToString('N'))
+    $missingHashBefore = Start-StandaloneBaseline $missingHashLocal $oldSource 'MissingHashKeepA;MissingHashKeepB'
+    Remove-TestOwnershipHash
+    $missingHashRecovery = Invoke-StandaloneDirect 'recover' $oldSource $missingHashLocal $null `
+        (Get-FileHash -LiteralPath (Join-Path $oldSource 'jnew.jar') -Algorithm SHA256).Hash.ToLowerInvariant() `
+        (Get-FileHash -LiteralPath (Join-Path $oldSource 'jnew.bat') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $missingHashAfter = Get-StandaloneState $missingHashLocal
+    $missingHashRecord = [IO.File]::ReadAllLines((Join-Path $missingHashLocal 'jnew\.jnew-install'))
+    Assert-InstallCase 'Pinned recovery repairs a missing registry hash only after validating both release payloads' `
+        ($missingHashRecovery.Code -eq 0 -and $missingHashAfter.MarkerHash -ceq $missingHashAfter.OwnerHash -and
+            $missingHashRecord[4] -ceq 'false' -and $missingHashAfter.Path -ceq $missingHashBefore.Path -and
+            $missingHashAfter.JarHash -ceq $missingHashBefore.JarHash -and $missingHashAfter.LauncherHash -ceq $missingHashBefore.LauncherHash) $missingHashRecovery.Text
+
+    foreach ($modifiedName in @('jnew.jar', 'jnew.bat')) {
+        $modifiedLocal = Join-Path $localRoot ('standalone recovery modified ' + $modifiedName + ' ' + [guid]::NewGuid().ToString('N'))
+        $modifiedBefore = Start-StandaloneBaseline $modifiedLocal $oldSource 'ModifiedRecoveryKeepA;ModifiedRecoveryKeepB'
+        $modifiedPath = Join-Path $modifiedLocal ('jnew\' + $modifiedName)
+        [IO.File]::WriteAllText($modifiedPath, 'modified recovery payload', [Text.Encoding]::ASCII)
+        $modifiedHash = (Get-FileHash -LiteralPath $modifiedPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $modifiedRecovery = Invoke-StandaloneDirect 'recover' $oldSource $modifiedLocal $null `
+            (Get-FileHash -LiteralPath (Join-Path $oldSource 'jnew.jar') -Algorithm SHA256).Hash.ToLowerInvariant() `
+            (Get-FileHash -LiteralPath (Join-Path $oldSource 'jnew.bat') -Algorithm SHA256).Hash.ToLowerInvariant()
+        $modifiedAfter = Get-StandaloneState $modifiedLocal
+        Assert-InstallCase "Recovery refuses a modified $modifiedName without changing marker or registry" `
+            ($modifiedRecovery.Code -ne 0 -and (Get-FileHash -LiteralPath $modifiedPath -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $modifiedHash -and
+                $modifiedAfter.MarkerHash -ceq $modifiedBefore.MarkerHash -and $modifiedAfter.OwnerHash -ceq $modifiedBefore.OwnerHash) $modifiedRecovery.Text
+    }
+
+    $metadataLocal = Join-Path $localRoot ('standalone recovery untrusted marker ' + [guid]::NewGuid().ToString('N'))
+    $metadataBefore = Start-StandaloneBaseline $metadataLocal $oldSource 'MetadataKeepA;MetadataKeepB'
+    $metadataMarkerPath = Join-Path $metadataLocal 'jnew\.jnew-install'
+    $metadataLines = [IO.File]::ReadAllLines($metadataMarkerPath)
+    $metadataLines[4] = 'untrusted'
+    [IO.File]::WriteAllLines($metadataMarkerPath, $metadataLines, [Text.Encoding]::ASCII)
+    $untrustedMetadataHash = (Get-FileHash -LiteralPath $metadataMarkerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $metadataRecovery = Invoke-StandaloneDirect 'recover' $oldSource $metadataLocal $null `
+        (Get-FileHash -LiteralPath (Join-Path $oldSource 'jnew.jar') -Algorithm SHA256).Hash.ToLowerInvariant() `
+        (Get-FileHash -LiteralPath (Join-Path $oldSource 'jnew.bat') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $metadataAfter = Get-StandaloneState $metadataLocal
+    Assert-InstallCase 'Recovery refuses marker metadata that conflicts with pinned official payloads' `
+        ($metadataRecovery.Code -ne 0 -and $metadataAfter.MarkerHash -ceq $untrustedMetadataHash -and
+            $metadataAfter.OwnerHash -ceq $metadataBefore.OwnerHash) $metadataRecovery.Text
+
+    $unexpectedRecoveryLocal = Join-Path $localRoot ('standalone recovery unexpected entry ' + [guid]::NewGuid().ToString('N'))
+    $unexpectedRecoveryBefore = Start-StandaloneBaseline $unexpectedRecoveryLocal $oldSource 'UnexpectedRecoveryKeepA;UnexpectedRecoveryKeepB'
+    $unexpectedRecoveryNote = Join-Path $unexpectedRecoveryLocal 'jnew\user-note.txt'
+    [IO.File]::WriteAllText($unexpectedRecoveryNote, 'unrelated user data', [Text.Encoding]::ASCII)
+    $unexpectedRecovery = Invoke-StandaloneDirect 'recover' $oldSource $unexpectedRecoveryLocal $null `
+        (Get-FileHash -LiteralPath (Join-Path $oldSource 'jnew.jar') -Algorithm SHA256).Hash.ToLowerInvariant() `
+        (Get-FileHash -LiteralPath (Join-Path $oldSource 'jnew.bat') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $unexpectedRecoveryAfter = Get-StandaloneState $unexpectedRecoveryLocal
+    Assert-InstallCase 'Recovery refuses unexpected installation entries without changing ownership' `
+        ($unexpectedRecovery.Code -ne 0 -and [IO.File]::Exists($unexpectedRecoveryNote) -and
+            $unexpectedRecoveryAfter.MarkerHash -ceq $unexpectedRecoveryBefore.MarkerHash -and
+            $unexpectedRecoveryAfter.OwnerHash -ceq $unexpectedRecoveryBefore.OwnerHash) $unexpectedRecovery.Text
+
+    $uninstallCrashLocal = Join-Path $localRoot ('standalone uninstall crash ' + [guid]::NewGuid().ToString('N'))
+    $uninstallCrashBefore = Start-StandaloneBaseline $uninstallCrashLocal $oldSource 'UninstallCrashKeepA;UninstallCrashKeepB'
+    $uninstallCrash = Invoke-StandaloneCrash 'uninstall' $oldSource $uninstallCrashLocal 'after-quarantine:.jnew-install'
+    $uninstallInterruptedState = Get-StandaloneState $uninstallCrashLocal
+    Assert-InstallCase 'A process exit during uninstall quarantine leaves verified recovery copies' `
+        ($uninstallCrash.Code -eq 73 -and $null -eq $uninstallInterruptedState.MarkerHash -and
+            $uninstallInterruptedState.OwnerHash -ceq $uninstallCrashBefore.OwnerHash) $uninstallCrash.Text
+    $uninstallRecovery = Invoke-StandaloneDirect 'recover' $oldSource $uninstallCrashLocal $null `
+        (Get-FileHash -LiteralPath (Join-Path $oldSource 'jnew.jar') -Algorithm SHA256).Hash.ToLowerInvariant() `
+        (Get-FileHash -LiteralPath (Join-Path $oldSource 'jnew.bat') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $uninstallRecoveredState = Get-StandaloneState $uninstallCrashLocal
+    $uninstallRecoveredRecord = [IO.File]::ReadAllLines((Join-Path $uninstallCrashLocal 'jnew\.jnew-install'))
+    Assert-InstallCase 'Explicit recovery restores an interrupted uninstall and uses PathAdded=false' `
+        ($uninstallRecovery.Code -eq 0 -and $uninstallRecoveredState.MarkerHash -ceq $uninstallRecoveredState.OwnerHash -and
+            $uninstallRecoveredRecord[4] -ceq 'false' -and $uninstallRecoveredState.Path -ceq $uninstallCrashBefore.Path) $uninstallRecovery.Text
 
     $pathFailureLocal = Join-Path $localRoot ('standalone uninstall PATH failure ' + [guid]::NewGuid().ToString('N'))
     $pathBefore = Start-StandaloneBaseline $pathFailureLocal $oldSource 'UninstallPathKeepA;UninstallPathKeepB'
@@ -256,11 +553,13 @@ try {
 
     $testClasses = Join-Path $localRoot 'regression classes'
     New-Item -ItemType Directory -Path $testClasses | Out-Null
-    & javac --release 17 -cp $jarPath -d $testClasses (Join-Path $root 'tests\InstallationCommandRegressionChecks.java')
-    if ($LASTEXITCODE -ne 0) { throw 'Could not compile installation regression checks.' }
-    $regressionOutput = & $javaPath -cp "$testClasses;$jarPath" InstallationCommandRegressionChecks $root $installDir $jarPath 2>&1
-    $regressionCode = $LASTEXITCODE
-    Assert-InstallCase 'Registry PATH types, Unicode, empty/missing/long values, normalization, concurrency, process bounds, and installer regressions' ($regressionCode -eq 0) ($regressionOutput -join "`n")
+    $productionSources = @(Get-ChildItem -LiteralPath (Join-Path $root 'src') -Filter '*.java' -File | ForEach-Object FullName)
+    $productionCompile = Invoke-NativeTool 'javac' (@('--release', '17', '-d', $testClasses) + $productionSources)
+    if ($productionCompile.ExitCode -ne 0) { throw "Could not compile production sources for installation regression checks: $($productionCompile.Output -join '`n')" }
+    $testCompile = Invoke-NativeTool 'javac' @('--release', '17', '-cp', "$testClasses;$jarPath", '-d', $testClasses, (Join-Path $root 'tests\InstallationCommandRegressionChecks.java'))
+    if ($testCompile.ExitCode -ne 0) { throw "Could not compile installation regression checks: $($testCompile.Output -join '`n')" }
+    $regression = Invoke-NativeTool $javaPath @('-cp', "$testClasses;$jarPath", 'InstallationCommandRegressionChecks', $root, $installDir, $jarPath)
+    Assert-InstallCase 'Registry PATH types, Unicode, empty/missing/long values, normalization, concurrency, process bounds, and installer regressions' ($regression.ExitCode -eq 0) ($regression.Output -join "`n")
 
     Set-RegistryPath '  KeepEntryA;KeepEntryB  ' ([Microsoft.Win32.RegistryValueKind]::String)
     $savedProcessPath = $env:PATH
@@ -322,17 +621,17 @@ try {
     if (-not $olderText.Contains('"1.1.1"')) { throw 'Could not prepare the older-version lifecycle fixture.' }
     [IO.File]::WriteAllText($olderParser, $olderText.Replace('"1.1.1"', '"1.0.0"'), [Text.UTF8Encoding]::new($false))
     $olderJavaSources = @(Get-ChildItem -LiteralPath $olderSource -Filter '*.java' -Recurse | ForEach-Object { $_.FullName })
-    & javac --release 17 -d $olderClasses @olderJavaSources
-    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the older-version lifecycle fixture.' }
-    & javac --release 8 -d $olderClasses (Join-Path $root 'launcher-src\RuntimeCheck.java')
-    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the Java 8 bootstrap for the older-version lifecycle fixture.' }
+    $olderCompile = Invoke-NativeTool 'javac' (@('--release', '17', '-d', $olderClasses) + $olderJavaSources)
+    if ($olderCompile.ExitCode -ne 0) { throw "Could not compile the older-version lifecycle fixture: $($olderCompile.Output -join '`n')" }
+    $launcherCompile = Invoke-NativeTool 'javac' @('--release', '8', '-d', $olderClasses, (Join-Path $root 'launcher-src\RuntimeCheck.java'))
+    if ($launcherCompile.ExitCode -ne 0) { throw "Could not compile the Java 8 bootstrap for the older-version lifecycle fixture: $($launcherCompile.Output -join '`n')" }
     $olderJar = Join-Path $olderPayload 'jnew.jar'
-    & jar --create --file $olderJar --manifest (Join-Path $root 'MANIFEST.MF') -C $olderClasses .
-    if ($LASTEXITCODE -ne 0) { throw 'Could not package the older-version lifecycle fixture.' }
+    $package = Invoke-NativeTool 'jar' @('--create', '--file', $olderJar, '--manifest', (Join-Path $root 'MANIFEST.MF'), '-C', $olderClasses, '.')
+    if ($package.ExitCode -ne 0) { throw "Could not package the older-version lifecycle fixture: $($package.Output -join '`n')" }
     Copy-Item -LiteralPath (Join-Path $root 'jnew.bat') -Destination (Join-Path $olderPayload 'jnew.bat')
-    $olderVersion = & $javaPath -jar $olderJar --version 2>&1
-    $olderVersionText = $olderVersion -join "`n"
-    Assert-InstallCase 'Older lifecycle fixture reports its older application version' ($LASTEXITCODE -eq 0 -and $olderVersionText -match '(?m)^jnew 1\.0\.0$') $olderVersionText
+    $olderVersion = Invoke-NativeTool $javaPath @('-jar', $olderJar, '--version')
+    $olderVersionText = $olderVersion.Output -join "`n"
+    Assert-InstallCase 'Older lifecycle fixture reports its older application version' ($olderVersion.ExitCode -eq 0 -and $olderVersionText -match '(?m)^jnew 1\.0\.0$') $olderVersionText
 
     $upgradeLocal = Join-Path $localRoot 'upgrade lifecycle local'
     $upgradeInstall = Join-Path $upgradeLocal 'jnew'
@@ -340,9 +639,9 @@ try {
     $r = Invoke-ArtifactWithInput $olderJar $olderPayload $upgradeLocal @('install') "y`n"
     Set-Content -LiteralPath (Join-Path $upgradeInstall 'user-note.txt') 'preserve through upgrade'
     $rUpgrade = Invoke-ArtifactWithInput $jarPath $root $upgradeLocal @('install')
-    $upgradeVersion = & $javaPath -jar (Join-Path $upgradeInstall 'jnew.jar') --version 2>&1
-    $upgradeVersionText = $upgradeVersion -join "`n"
-    Assert-InstallCase 'Newer release upgrades an older owned install and preserves unrelated files' ($r.Code -eq 0 -and $rUpgrade.Code -eq 0 -and $LASTEXITCODE -eq 0 -and $upgradeVersionText -match '(?m)^jnew 1\.1\.1$' -and (Get-Content -LiteralPath (Join-Path $upgradeInstall 'user-note.txt') -Raw).Trim() -eq 'preserve through upgrade' -and (Get-RegistryPathText).Contains($upgradeInstall)) "$($r.Text) $($rUpgrade.Text) $upgradeVersionText"
+    $upgradeVersion = Invoke-NativeTool $javaPath @('-jar', (Join-Path $upgradeInstall 'jnew.jar'), '--version')
+    $upgradeVersionText = $upgradeVersion.Output -join "`n"
+    Assert-InstallCase 'Newer release upgrades an older owned install and preserves unrelated files' ($r.Code -eq 0 -and $rUpgrade.Code -eq 0 -and $upgradeVersion.ExitCode -eq 0 -and $upgradeVersionText -match '(?m)^jnew 1\.1\.1$' -and (Get-Content -LiteralPath (Join-Path $upgradeInstall 'user-note.txt') -Raw).Trim() -eq 'preserve through upgrade' -and (Get-RegistryPathText).Contains($upgradeInstall)) "$($r.Text) $($rUpgrade.Text) $upgradeVersionText"
     $upgradeRecordPath = Join-Path $upgradeInstall '.jnew-install'
     $upgradeRecordLines = [IO.File]::ReadAllLines($upgradeRecordPath)
     $upgradeJarHash = (Get-FileHash -LiteralPath (Join-Path $upgradeInstall 'jnew.jar') -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -453,9 +752,8 @@ try {
     New-Item -ItemType Directory -Path $incompleteSource | Out-Null
     Copy-Item -LiteralPath $jarPath -Destination (Join-Path $incompleteSource 'jnew.jar')
     $env:LOCALAPPDATA = Join-Path $localRoot 'missing-payload-local'
-    $output = '' | & $javaPath -jar (Join-Path $incompleteSource 'jnew.jar') install 2>&1
-    $failureCode = $LASTEXITCODE
-    Assert-InstallCase 'Missing installation payload fails before changing PATH or creating target' ($failureCode -ne 0 -and -not (Test-Path $env:LOCALAPPDATA)) ($output -join "`n")
+    $incompleteRun = Invoke-NativeTool $javaPath @('-jar', (Join-Path $incompleteSource 'jnew.jar'), 'install') ''
+    Assert-InstallCase 'Missing installation payload fails before changing PATH or creating target' ($incompleteRun.ExitCode -ne 0 -and -not (Test-Path $env:LOCALAPPDATA)) ($incompleteRun.Output -join "`n")
 
     Write-Output "RESULT: $passed Windows installation checks passed"
 } finally {

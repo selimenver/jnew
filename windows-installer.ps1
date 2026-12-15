@@ -1,4 +1,8 @@
-param([ValidateSet('install', 'uninstall')][string]$Action)
+param(
+    [ValidateSet('install', 'uninstall', 'recover')][string]$Action,
+    [string]$ExpectedJarSha256,
+    [string]$ExpectedLauncherSha256
+)
 $ErrorActionPreference = 'Stop'
 
 $script:InstallerSourceRoot = $PSScriptRoot
@@ -272,6 +276,59 @@ function Open-TransactionArtifact([string]$Path, [bool]$ForDelete) {
     }
 }
 
+function Get-StrictArtifactHash([string]$Path) {
+    $snapshot = Open-TransactionArtifact $Path $false
+    try { return $snapshot.Hash }
+    finally {
+        $snapshot.Stream.Dispose()
+        $snapshot.Handle.Dispose()
+    }
+}
+
+function Assert-NoReparsePath([string]$Path, [switch]$MustExist) {
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $current = [IO.Path]::GetPathRoot($fullPath)
+    if (-not (Test-EntryExistsNoFollow $current)) { throw "Required path root is missing: $current" }
+    $attributes = [IO.File]::GetAttributes($current)
+    if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Refusing a reparse-point path root: $current" }
+    $remainder = $fullPath.Substring($current.Length)
+    $parts = @($remainder.Split([IO.Path]::DirectorySeparatorChar, [StringSplitOptions]::RemoveEmptyEntries))
+    for ($index = 0; $index -lt $parts.Count; $index++) {
+        $current = Join-Path $current $parts[$index]
+        if (-not (Test-EntryExistsNoFollow $current)) {
+            if ($MustExist) { throw "Required path is missing: $current" }
+            return
+        }
+        $attributes = [IO.File]::GetAttributes($current)
+        if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Refusing a reparse-point path: $current" }
+        if ($index -lt ($parts.Count - 1) -and ($attributes -band [IO.FileAttributes]::Directory) -eq 0) {
+            throw "A path component is not a directory: $current"
+        }
+    }
+}
+
+function Assert-RecoveryDirectoryEntries([string]$InstallDir) {
+    $knownTransactionName = '^\.jnew-(?:stage-[0-9a-f]{32}|(?:record-stage|backup|failed-publish|remove-backup|remove-quarantine)-[0-9a-f]{32}-.+|recovery-(?:stage|backup)-[0-9a-f]{32}(?:-.+)?)$'
+    foreach ($item in @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction Stop)) {
+        if ($item.Name -in @('jnew.jar', $script:InstallerLauncherName, $script:InstallerMarkerName)) { continue }
+        if ($item.Name -notmatch $knownTransactionName) {
+            throw "Recovery refused an unexpected installation entry: $($item.FullName)"
+        }
+        $attributes = [IO.File]::GetAttributes($item.FullName)
+        if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Recovery refused a reparse-point transaction artifact: $($item.FullName)"
+        }
+        if (($attributes -band [IO.FileAttributes]::Directory) -ne 0) {
+            if ($item.Name -notmatch '^\.jnew-stage-[0-9a-f]{32}$' -or
+                    @(Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction Stop).Count -ne 0) {
+                throw "Recovery refused a non-empty or unexpected transaction directory: $($item.FullName)"
+            }
+        } else {
+            [void](Get-StrictArtifactHash $item.FullName)
+        }
+    }
+}
+
 function Add-PreservedPath($Transaction, [string]$Path) {
     if ([string]::IsNullOrEmpty($Path)) { return }
     if (-not $Transaction.PreservePaths.Contains($Path)) { $Transaction.PreservePaths.Add($Path) }
@@ -343,6 +400,7 @@ function Restore-OwnershipHash($Transaction, [Collections.Generic.List[string]]$
         if ($current -cne $Transaction.OwnershipAfter) {
             throw 'The registry ownership value changed independently; it was left unchanged.'
         }
+        Invoke-InstallerCheckpoint 'before-ownership-rollback' @{ Before = $Transaction.OwnershipBefore; After = $Transaction.OwnershipAfter }
         if ($null -eq $Transaction.OwnershipBefore) {
             Remove-OwnershipHash $Transaction.OwnershipAfter
         } else {
@@ -443,6 +501,7 @@ function Write-Record($Transaction, [string]$MarkerPath, [string]$JarHash, [stri
     if ($Transaction.Previous['marker'].Exists) {
         Register-TransactionArtifact $Transaction $backupPath $Transaction.Previous['marker'].Hash
     }
+    Invoke-InstallerCheckpoint 'after-marker-publication' @{ Path = $MarkerPath; Hash = $recordHash }
     return $recordHash
 }
 
@@ -921,12 +980,123 @@ function Invoke-UninstallTransaction([string]$SourceDirectory, [string]$LocalRoo
     if (-not $record.PathAdded) { Write-Host 'No PATH entry was recorded as jnew-added; any user-managed entry was left unchanged. Remove it manually if desired.' }
 }
 
-function Invoke-JnewInstaller([string]$Action, [string]$SourceDirectory = $script:InstallerSourceRoot, [bool]$Confirmed = $false) {
+function Invoke-RecoveryTransaction([string]$SourceDirectory, [string]$LocalRoot,
+        [string]$ExpectedJarSha256, [string]$ExpectedLauncherSha256) {
+    if ($ExpectedJarSha256 -notmatch '^[0-9a-fA-F]{64}$' -or
+            $ExpectedLauncherSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+        throw 'Recovery requires independently obtained SHA-256 pins for both official release files.'
+    }
+    $expectedJarHash = $ExpectedJarSha256.ToLowerInvariant()
+    $expectedLauncherHash = $ExpectedLauncherSha256.ToLowerInvariant()
+    $installDir = [IO.Path]::GetFullPath((Join-Path $LocalRoot 'jnew'))
+    if (-not (Test-EntryExistsNoFollow $installDir)) { throw "Recovery refused because the installation directory is missing: $installDir" }
+    Assert-NoReparsePath $LocalRoot -MustExist
+    Assert-NoReparsePath $installDir -MustExist
+    $installAttributes = [IO.File]::GetAttributes($installDir)
+    if (($installAttributes -band [IO.FileAttributes]::Directory) -eq 0) { throw "Recovery refused a non-directory installation path: $installDir" }
+
+    $sourceDirectory = [IO.Path]::GetFullPath($SourceDirectory)
+    Assert-NoReparsePath $sourceDirectory -MustExist
+    $sourceJar = Join-Path $sourceDirectory 'jnew.jar'
+    $sourceLauncher = Join-Path $sourceDirectory $script:InstallerLauncherName
+    Assert-NoReparsePath $sourceJar -MustExist
+    Assert-NoReparsePath $sourceLauncher -MustExist
+    $sourceSnapshots = [Collections.Generic.List[object]]::new()
+    $payloadSnapshots = [Collections.Generic.List[object]]::new()
+    try {
+        $sourceJarSnapshot = Open-TransactionArtifact $sourceJar $false
+        $sourceSnapshots.Add($sourceJarSnapshot)
+        $sourceLauncherSnapshot = Open-TransactionArtifact $sourceLauncher $false
+        $sourceSnapshots.Add($sourceLauncherSnapshot)
+        if ($sourceJarSnapshot.Hash -cne $expectedJarHash -or $sourceLauncherSnapshot.Hash -cne $expectedLauncherHash) {
+            throw 'The supplied release files do not match the independently provided SHA-256 pins.'
+        }
+
+        Assert-RecoveryDirectoryEntries $installDir
+        $installedJar = Join-Path $installDir 'jnew.jar'
+        $installedLauncher = Join-Path $installDir $script:InstallerLauncherName
+        $payloads = @(
+            @{ Path = $installedJar; Source = $sourceJar; Hash = $expectedJarHash; Name = 'JAR' },
+            @{ Path = $installedLauncher; Source = $sourceLauncher; Hash = $expectedLauncherHash; Name = 'launcher' }
+        )
+        $missingPayloads = [Collections.Generic.List[object]]::new()
+        foreach ($payload in $payloads) {
+            if (Test-EntryExistsNoFollow $payload.Path) {
+                $snapshot = Open-TransactionArtifact $payload.Path $false
+                $payloadSnapshots.Add($snapshot)
+                if ($snapshot.Hash -cne $payload.Hash) {
+                    throw "Recovery refused a modified installed $($payload.Name): $($payload.Path)"
+                }
+            } else {
+                $missingPayloads.Add($payload)
+            }
+        }
+
+        $markerPath = Join-Path $installDir $script:InstallerMarkerName
+        $markerExists = Test-EntryExistsNoFollow $markerPath
+        $previousMarkerHash = $null
+        if ($markerExists) {
+            $previousMarkerHash = Get-StrictArtifactHash $markerPath
+            $record = Read-Record $markerPath
+        }
+        $oldOwnershipHash = Get-OwnershipHash
+
+        foreach ($payload in $missingPayloads) {
+            [IO.File]::Copy($payload.Source, $payload.Path, $false)
+            if ((Get-StrictArtifactHash $payload.Path) -cne $payload.Hash) {
+                throw "A restored official $($payload.Name) failed its SHA-256 verification: $($payload.Path)"
+            }
+            $payloadSnapshots.Add((Open-TransactionArtifact $payload.Path $false))
+        }
+
+        if ($markerExists -and $missingPayloads.Count -eq 0 -and $oldOwnershipHash -ceq $previousMarkerHash) {
+            if ($record.JarHash -ceq $expectedJarHash -and $record.LauncherHash -ceq $expectedLauncherHash) {
+                Write-Host 'The installation payload and registry ownership hash are already verified; no recovery changes were needed.'
+                return
+            }
+        }
+
+        Assert-RecoveryDirectoryEntries $installDir
+        $transaction = New-InstallerTransaction $installDir
+        $transaction.Previous['marker'] = @{ Exists = $markerExists; Hash = $previousMarkerHash }
+        if ($markerExists) {
+            $transaction.Backups['marker'] = New-TransactionPath $transaction 'recovery-backup' 'marker'
+        }
+        $newMarkerHash = Write-Record $transaction $markerPath $expectedJarHash $expectedLauncherHash $false
+        Invoke-InstallerCheckpoint 'after-recovery-marker-write' @{ Path = $markerPath; Hash = $newMarkerHash }
+        foreach ($payload in $payloads) {
+            if ((Get-StrictArtifactHash $payload.Path) -cne $payload.Hash) {
+                throw "An installed payload changed during recovery: $($payload.Path)"
+            }
+        }
+        if ((Get-OwnershipHash) -cne $oldOwnershipHash) {
+            throw 'The registry ownership value changed during recovery; the marker backup was preserved.'
+        }
+        Set-OwnershipHash $newMarkerHash
+        if ((Get-StrictArtifactHash $markerPath) -cne $newMarkerHash -or (Get-OwnershipHash) -cne $newMarkerHash) {
+            throw 'Recovery could not verify the marker and registry ownership hash together; preserve the recovery backup and retry.'
+        }
+        Write-Host "Recovered jnew ownership for independently verified files in $installDir. PathAdded was set to false; review PATH manually if needed."
+    } finally {
+        foreach ($snapshot in $payloadSnapshots) {
+            $snapshot.Stream.Dispose()
+            $snapshot.Handle.Dispose()
+        }
+        foreach ($snapshot in $sourceSnapshots) {
+            $snapshot.Stream.Dispose()
+            $snapshot.Handle.Dispose()
+        }
+    }
+}
+
+function Invoke-JnewInstaller([string]$Action, [string]$SourceDirectory = $script:InstallerSourceRoot,
+        [bool]$Confirmed = $false, [string]$ExpectedJarSha256, [string]$ExpectedLauncherSha256) {
     try {
         if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { throw 'LOCALAPPDATA is not set for this user.' }
         $localRoot = [IO.Path]::GetFullPath($env:LOCALAPPDATA)
         if ($Action -eq 'install') { Invoke-InstallTransaction $SourceDirectory $localRoot $Confirmed }
-        else { Invoke-UninstallTransaction $SourceDirectory $localRoot $Confirmed }
+        elseif ($Action -eq 'uninstall') { Invoke-UninstallTransaction $SourceDirectory $localRoot $Confirmed }
+        else { Invoke-RecoveryTransaction $SourceDirectory $localRoot $ExpectedJarSha256 $ExpectedLauncherSha256 }
         return 0
     } catch {
         [Console]::Error.WriteLine("jnew installer: $($_.Exception.Message)")
@@ -935,5 +1105,5 @@ function Invoke-JnewInstaller([string]$Action, [string]$SourceDirectory = $scrip
 }
 
 if ($PSBoundParameters.ContainsKey('Action')) {
-    exit (Invoke-JnewInstaller -Action $Action)
+    exit (Invoke-JnewInstaller -Action $Action -ExpectedJarSha256 $ExpectedJarSha256 -ExpectedLauncherSha256 $ExpectedLauncherSha256)
 }

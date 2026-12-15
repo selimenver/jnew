@@ -63,6 +63,7 @@ public final class InstallationCommandRegressionChecks {
         checkRecordParsing(target);
         checkJarReplacementTransactions(source, target.resolveSibling("jar replacement transactions"));
         checkTransactionSymlinkSubstitution(source, target.resolveSibling("symlink transaction checks"));
+        checkMissingOwnershipHashRefused(source, target.resolveSibling("missing ownership hash"));
         checkOwnershipHashWriteRollback(source, target.resolveSibling("hash failure"));
         checkPartialUninstallRecovery(source, target.resolveSibling("partial uninstall"));
         checkProcessBounds();
@@ -285,6 +286,29 @@ public final class InstallationCommandRegressionChecks {
         }
         if (failingEditor.ownershipHash != null) throw new AssertionError("A partially applied registry ownership update was not rolled back.");
         Files.delete(target);
+    }
+
+    private static void checkMissingOwnershipHashRefused(Path source, Path target) throws Exception {
+        Files.createDirectories(target);
+        MemoryOwnershipEditor editor = new MemoryOwnershipEditor();
+        InstallationCommand.installFiles(source, target, "jnew.bat", false, editor);
+        String originalJarHash = sha256(target.resolve("jnew.jar"));
+        String originalLauncherHash = sha256(target.resolve("jnew.bat"));
+        String originalMarkerHash = sha256(target.resolve(".jnew-install"));
+        editor.ownershipHash = null;
+        try {
+            InstallationCommand.installFiles(source, target, "jnew.bat", false, editor);
+            throw new AssertionError("A matching installed payload authenticated its missing Windows registry ownership hash.");
+        } catch (IOException expected) {
+            if (!expected.getMessage().contains("ownership record")) throw expected;
+        }
+        if (!sha256(target.resolve("jnew.jar")).equals(originalJarHash)
+                || !sha256(target.resolve("jnew.bat")).equals(originalLauncherHash)
+                || !sha256(target.resolve(".jnew-install")).equals(originalMarkerHash)
+                || editor.ownershipHash != null) {
+            throw new AssertionError("Refusing self-authentication changed installed files or recreated the missing registry hash.");
+        }
+        deleteTestTree(target);
     }
 
     private static void checkJarReplacementTransactions(Path source, Path root) throws Exception {

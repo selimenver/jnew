@@ -254,15 +254,7 @@ final class InstallationCommand {
         } else {
             if (windowsOwnershipRecord) {
                 String recordedHash = hash(target.resolve(MARKER));
-                String registryHash = ownershipEditor.readOwnershipHash();
-                if (registryHash == null) {
-                    if (!old.jarHash().equals(hash(sourceJar)) || !old.launcherHash().equals(hash(sourceLauncher))) {
-                        throw new IOException("The Windows ownership hash is missing and the installed payload differs from this release; refusing to adopt it.");
-                    }
-                    System.err.println("Warning: recovering a matching jnew installation with a missing registry ownership hash.");
-                } else {
-                    ownershipEditor.verifyOwnershipHash(recordedHash);
-                }
+                ownershipEditor.verifyOwnershipHash(recordedHash);
             } else if (!old.jarHash().equals(hash(sourceJar)) || !old.launcherHash().equals(hash(sourceLauncher))) {
                 throw new IOException("An older jnew installation is present. Uninstall it before installing different files.");
             }
