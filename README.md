@@ -52,15 +52,15 @@ jnew run
 | `jnew list` | List the available templates. |
 | `jnew new console -n MyApp` | Create a console application. |
 | `jnew new library -n MyLibrary` | Create a reusable Java library. |
-| `jnew new web -n MyWebsite` | Create a loopback JTE website with an interactive counter. |
+| `jnew new web -n MyWebsite` | Create a loopback Vaadin website with an interactive counter. |
 | `jnew new console -n MyApp --git` | Create a console application and initialize an empty Git repository. |
 | `jnew new library -n MyLibrary --git` | Create a library and initialize an empty Git repository. |
 | `jnew new web -n MyWebsite --git` | Create a web project and initialize an empty Git repository. |
 | `jnew build` | Compile Java files recursively from `src` into `build`. |
 | `jnew run` | Build and run the single detected entry point. |
 | `jnew run --main example.app.Main` | Build and run the selected fully qualified class. |
-| `jnew add gg.jte:jte:3.2.5` | Add a fixed-version dependency, resolve its runtime dependencies, and restore the JARs. |
-| `jnew remove gg.jte:jte` | Remove a declared dependency and its now-unused lock entries. |
+| `jnew add com.vaadin:vaadin-core-internal:24.10.15` | Add a fixed-version dependency, resolve its runtime dependencies, and restore the JARs. |
+| `jnew remove com.vaadin:vaadin-core-internal` | Remove a declared dependency and its now-unused lock entries. |
 | `jnew deps list` | List dependencies declared in `jnew.json`. |
 | `jnew restore` | Restore and verify dependencies, using `jnew.lock` when it matches the configuration. |
 | `jnew clean` | Remove regular `.class` files under `build`, preserving other files. |
@@ -85,14 +85,19 @@ jnew resolves Java dependencies itself using Java standard-library APIs; it does
 ```json
 {
   "name": "MyWebApp",
-  "mainClass": "example.Main",
+  "mainClass": "Main",
   "dependencies": {
-    "gg.jte:jte": "3.2.5"
+    "com.vaadin:vaadin-core-internal": "24.10.15",
+    "com.vaadin:vaadin-dev-bundle": "24.10.15",
+    "com.vaadin:flow-push": "24.10.19",
+    "org.apache.tomcat.embed:tomcat-embed-core": "10.1.63",
+    "org.apache.tomcat.embed:tomcat-embed-websocket": "10.1.63",
+    "org.slf4j:slf4j-api": "2.0.19"
   }
 }
 ```
 
-JTE 3.2.5 is compatible with Java 17 and its Maven Central POM requires `gg.jte:jte-runtime:3.2.5` and `gg.jte:jte-extension-api:3.2.5`; the extension API also requires `jte-runtime`. jnew resolves these runtime artifacts. Projects using `.kte` templates must also declare `gg.jte:jte-kotlin:3.2.5`; it brings the Kotlin compiler and its runtime dependency graph so JTE can compile Kotlin templates on demand. Use `jnew add gg.jte:jte:3.2.5` for Java `.jte` templates, or declare the Kotlin module as well for `.kte` templates. `jnew remove gg.jte:jte` updates the declaration and lockfile, and `jnew deps list` shows direct declarations.
+The generated web template uses Vaadin Flow 24.10.15 (Java 17 compatible; its Flow server modules are 24.10.19) with embedded Tomcat 10.1.63 (Jakarta Servlet 6.0), Tomcat's WebSocket module, Flow Push, and SLF4J 2.0.19. Vaadin's pinned `vaadin-dev-bundle` supplies the precompiled built-in component frontend; the generated `frontend/index.html` references that bundle. Its script filenames are version-specific, so update the index shell and its regression checks together when upgrading the bundle. No Node.js, npm, Bun, Maven, or Gradle installation or frontend preparation command is needed. The server binds to `127.0.0.1`; an available port is selected by default, or set `PORT` / pass a port as the first application argument.
 
 `jnew.lock` records each direct dependency's resolved artifact closure and SHA-256 hashes. `jnew restore` uses a matching lockfile to restore missing JARs without re-resolving versions; if the declared dependencies changed, it resolves their POMs and writes a new lockfile. Downloaded files are checked against repository `.sha256` files when available, and their computed hashes are recorded in the lockfile and local cache. Cached JARs are reused only after their recorded or repository-provided hash matches. These SHA-256 checks verify JAR bytes against the lockfile; the lockfile itself is not cryptographically signed or independently tamper-proof. Review `jnew.lock` changes and commit the file to version control so its contents can be audited and protected by the repository's normal review process.
 
@@ -108,15 +113,27 @@ Project configuration and lockfile writes stage complete content and use `ATOMIC
 
 Dependency staging cleanup deletes JAR entries relative to an open `SecureDirectoryStream` where available. The standard Windows Java filesystem provider does not expose this capability, so jnew deliberately retains staged dependency files and reports the reason and exact directory rather than falling back to unsafe path-based deletion. This is a security fallback, not a dependency, compilation, or execution failure: builds can succeed with a cleanup warning, and runs preserve the application's actual exit code while reporting cleanup failures separately. Previously retained staging directories are never removed automatically; review the reported path before manual cleanup. Java cannot bind removal of the staging directory name itself to the verified identity on every provider; a same-user process able to modify the private cache can race that final name removal, which may fail or remove an empty replacement directory, but cleanup is non-recursive and does not delete files within a replacement directory.
 
-The POM resolver intentionally supports a small subset: explicit fixed-version JAR dependencies in compile/runtime scope, local POM properties (including `${project.version}`), optional dependencies, and exact or wildcard Maven exclusions. Exclusions apply to transitive descendants, not to the dependency that declares the exclusion. Dependency-management metadata is validated but its versions are not applied; dependencies relying on a managed version and imported BOMs are rejected. The resolver also rejects duplicate or unknown dependency fields, unsupported scopes and dependency types, mismatched artifact coordinates, duplicate dependency entries, unresolved compile/runtime versions, and conflicting transitive versions rather than guessing. Parent POM coordinates and cycles are checked; parent POMs declaring inherited compile/runtime dependencies fail closed. Parent property inheritance, imported BOMs, profile dependencies, relocation, version ranges, classifiers, system scope/path, plugins, and non-JAR packaging/types are not implemented. POMs requiring those features fail with an explanation instead of silently omitting dependencies. JAR names, duplicate entries, declared and actual expanded sizes, and entry CRCs are checked before a JAR is cached or staged. Projects with no dependencies continue to build and run without a lockfile.
+The POM resolver intentionally supports a small subset: explicit fixed-version JAR dependencies in compile/runtime scope, parent dependency/property inheritance, fixed-version imported BOMs, local POM properties (including `${project.version}`), optional dependencies, and exact or wildcard Maven exclusions. Managed versions are applied only from validated fixed-version entries; unresolved properties, unsupported managed type/scope metadata, activated Maven profiles, and ambiguous BOM versions fail closed when consumed. Exclusions apply to transitive descendants, not to the dependency that declares the exclusion. The resolver rejects duplicate or unknown dependency fields, unsupported scopes and dependency types, mismatched artifact coordinates, duplicate dependency entries, unresolved compile/runtime versions, and transitive version conflicts. An explicit direct dependency pin takes precedence over transitive versions of that coordinate; without such a pin, conflicting versions are rejected instead of guessed. Parent POM coordinates and cycles are checked. Relocation, version ranges, classifiers, system scope/path, plugins, and non-JAR artifact types are not implemented. POMs requiring unsupported features fail with an explanation instead of silently omitting dependencies. JAR names, duplicate entries, declared and actual expanded sizes, and entry CRCs are checked before a JAR is cached or staged. Projects with no dependencies continue to build and run without a lockfile.
 
 ## Generated projects
 
 Builds record source-managed resources and their content hashes. On rebuild, an unchanged output whose source was deleted or renamed is omitted; modified managed outputs with no current source and untracked user-created files are preserved, while current source content wins at matching paths. Existing `build` directories created before this metadata was introduced have no reliable resource provenance, so jnew preserves their non-class files rather than guessing; review and remove stale resources from those legacy builds manually if needed.
 
-Each generated project contains `src`, `.gitignore`, and `README.md`. Console projects print `Hello, World!`. Library projects contain an example public class and `hello()` method. Web projects use Java's built-in `HttpServer`, JTE 3.2.5 with its `.kte` compiler module, and a server-side counter with a fetch-based increment button. They bind to `127.0.0.1` by default and select an available port; the URL is printed at startup. Set `PORT` to a specific port if needed. Run `jnew restore` before `jnew build` or `jnew run` to download JTE and its Kotlin compiler dependencies and create the lockfile. Non-Java files under `src` are copied into `build` as runtime classpath resources, allowing the JTE template and public assets to load from the generated build. Project names must be valid Java identifiers. jnew will not overwrite an existing path.
+Each generated project contains `src`, `.gitignore`, and `README.md`; web projects also contain a precompiled Vaadin frontend index shell under `frontend/`. Console projects print `Hello, World!`. Library projects contain an example public class and `hello()` method. Web projects use a Java `@Route` view, direct embedded Tomcat, a server-side counter, and a Vaadin button event listener. The bootstrap binds only to `127.0.0.1` and selects an available port by default; set `PORT` or pass a port argument to select one explicitly. Run `jnew restore` before `jnew build` or `jnew run` to lock and verify Vaadin, frontend-bundle, and container artifacts. Tomcat exposes the verified JARs' `META-INF/resources` for Flow Push and serves the precompiled bundle without invoking a frontend package manager. Project names must be valid Java identifiers. jnew will not overwrite an existing path.
 
 The optional `--git` flag requires Git to be installed and available on `PATH`. jnew initializes the repository in the generated project; it does not stage files or create a commit. If Git is unavailable or initialization fails, generation fails and the incomplete project is discarded.
+
+To create and run a web project with no frontend package manager installed:
+
+```powershell
+jnew new web -n MyWebsite
+Push-Location MyWebsite
+try {
+    jnew restore
+    jnew build
+    jnew run
+} finally { Pop-Location }
+```
 
 Build and run commands operate on the current working directory. A typical console project looks like:
 
@@ -145,7 +162,7 @@ chmod +x jnew
 ./jnew --version
 ```
 
-Run the dependency manager regression checks with a JDK 17 or newer. The default suite uses a local in-process repository and does not require network access; the optional `real-central-jte` mode downloads JTE 3.2.5 from Maven Central:
+Run the dependency manager regression checks with a JDK 17 or newer. The default suite uses a local in-process repository and does not require network access; optional `real-central-jte` and `real-central-vaadin` modes verify the JTE and Vaadin/Tomcat graphs against Maven Central. The Vaadin mode also starts the generated probe with Node/npm/Bun removed from `PATH`:
 
 ```powershell
 New-Item -ItemType Directory -Force .\build\dependency-test-classes | Out-Null
@@ -153,6 +170,7 @@ $sources = @((Get-ChildItem .\src -Filter *.java -File).FullName) + @((Get-Child
 & "$env:JAVA_HOME\bin\javac.exe" --release 17 -Xlint:all -d .\build\dependency-test-classes $sources
 & "$env:JAVA_HOME\bin\java.exe" -cp .\build\dependency-test-classes DependencyManagementRegressionChecks
 & "$env:JAVA_HOME\bin\java.exe" -cp .\build\dependency-test-classes DependencyManagementRegressionChecks real-central-jte
+& "$env:JAVA_HOME\bin\java.exe" -cp .\build\dependency-test-classes DependencyManagementRegressionChecks real-central-vaadin
 & "$env:JAVA_HOME\bin\java.exe" -cp .\build\dependency-test-classes WebTemplateRegressionChecks
 ```
 
@@ -163,10 +181,11 @@ mkdir -p build/dependency-test-classes
 javac --release 17 -Xlint:all -d build/dependency-test-classes src/*.java tests/*.java
 java -cp build/dependency-test-classes DependencyManagementRegressionChecks
 java -cp build/dependency-test-classes DependencyManagementRegressionChecks real-central-jte
+java -cp build/dependency-test-classes DependencyManagementRegressionChecks real-central-vaadin
 java -cp build/dependency-test-classes WebTemplateRegressionChecks
 ```
 
-`WebTemplateRegressionChecks` generates both web variants, restores the JTE/Kotlin template graph from Maven Central, builds and runs a generated site, and sends HTTP requests using an ephemeral port. It also checks the existing console and library templates, Git initialization without staging or commits, static assets, invalid routes/methods, concurrent counter updates, and interrupted-run cleanup.
+`WebTemplateRegressionChecks` generates both web variants, restores and locks the Vaadin/Tomcat frontend graph from Maven Central, compiles and runs a generated site with an isolated PATH lacking Node/npm/Bun, and checks root/bundle/Flow Push responses, port diagnostics, and child cleanup using ephemeral ports. When Chrome, Chromium, or Edge is available (or selected with `JNEW_BROWSER`), the suite also uses a temporary headless browser profile to click the Vaadin button and verify the displayed server-side count; it reports an explicit skip if no supported browser is installed. It also checks the existing console and library templates and Git initialization without staging or commits.
 
 Do not package a JAR created by manually archiving an existing `build/` directory: it may contain stale classes or test output. The default release packaging workflows independently compile into fresh temporary output and compare the complete entry set and every JAR entry's SHA-256 against that output. Linux prebuilt mode instead checks the supplied JAR's expected SHA-256, complete production class inventory, manifest, and resource contents against a fresh local production build; it then stages the no-follow copy and rechecks its hash and inventory in the final archive. Test classes, missing entries, duplicate or unsafe entries, and unexpected resources fail closed in either mode.
 

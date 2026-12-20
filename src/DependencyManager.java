@@ -70,6 +70,7 @@ final class DependencyManager {
     private static final int MAX_ARTIFACTS = 256;
     private static final int MAX_DEPENDENCY_DEPTH = 32;
     private static final int MAX_RESOLUTION_STEPS = 2_048;
+    private static final int MAX_MANAGED_DEPENDENCIES = 10_000;
     private static final long MAX_JAR_BYTES = 256L * 1024 * 1024;
     private static final int MAX_POM_BYTES = 4 * 1024 * 1024;
     private static final int MAX_POM_ELEMENT_DEPTH = 128;
@@ -89,6 +90,8 @@ final class DependencyManager {
             1024L * 1024 * 1024, 2_048, 5 * 60 * 1_000L, 1024L * 1024 * 1024);
     private static final Pattern SHA256 = Pattern.compile("(?i)^[0-9a-f]{64}$");
     private static final Pattern PROPERTY = Pattern.compile("\\$\\{([^}]+)}");
+    private static final String AMBIGUOUS_PROPERTY = "\u0000";
+    private static final String UNSUPPORTED_MANAGED_ENTRY = "\u0001";
     private static Path testCacheRoot;
     private static URI testRepository;
     private static RestoreLimits testRestoreLimits;
@@ -342,13 +345,15 @@ final class DependencyManager {
 
     private static ResolvedGraph resolve(Map<String, String> direct, RestoreOperation operation) throws IOException {
         Map<String, String> versions = new TreeMap<>();
+        Map<String, String> directVersions = new TreeMap<>(direct);
         Map<String, LockedRoot> roots = new TreeMap<>();
         int[] resolutionSteps = {0};
+        versions.putAll(directVersions);
         for (Map.Entry<String, String> root : direct.entrySet()) {
             Dependency dependency = Dependency.fromKeyAndVersion(root.getKey(), root.getValue());
             Set<String> visited = new LinkedHashSet<>();
             Set<String> closure = new LinkedHashSet<>();
-            collect(dependency, Set.of(), Set.of(), visited, closure, versions, 0, resolutionSteps, operation);
+            collect(dependency, Set.of(), Set.of(), visited, closure, versions, directVersions, 0, resolutionSteps, operation);
             List<String> artifacts = closure.stream().sorted().toList();
             roots.put(root.getKey(), new LockedRoot(root.getValue(), artifacts));
         }
@@ -363,7 +368,8 @@ final class DependencyManager {
 
     private static void collect(Dependency dependency, Set<String> inheritedExclusions, Set<String> edgeExclusions,
                                 Set<String> visited,
-                                Set<String> closure, Map<String, String> versions, int depth, int[] resolutionSteps,
+                                Set<String> closure, Map<String, String> versions, Map<String, String> directVersions,
+                                int depth, int[] resolutionSteps,
                                 RestoreOperation operation) throws IOException {
         operation.check();
         if (depth > MAX_DEPENDENCY_DEPTH) throw new IOException("Dependency graph exceeds the " + MAX_DEPENDENCY_DEPTH + " level limit.");
@@ -371,8 +377,12 @@ final class DependencyManager {
         if (++resolutionSteps[0] > MAX_RESOLUTION_STEPS) throw new IOException("Dependency graph exceeds the " + MAX_RESOLUTION_STEPS + " resolution-step limit.");
         String previousVersion = versions.putIfAbsent(dependency.key(), dependency.version());
         if (previousVersion != null && !previousVersion.equals(dependency.version())) {
-            throw new IOException("Conflicting fixed versions for " + dependency.key() + ": " + previousVersion + " and " + dependency.version()
-                    + ". Align the versions explicitly; automatic version selection is not supported.");
+            String directVersion = directVersions.get(dependency.key());
+            if (directVersion == null || !directVersion.equals(previousVersion)) {
+                throw new IOException("Conflicting fixed versions for " + dependency.key() + ": " + previousVersion + " and " + dependency.version()
+                        + ". Pin one version directly in jnew.json to resolve this conflict.");
+            }
+            dependency = Dependency.of(dependency.groupId(), dependency.artifactId(), directVersion);
         }
         if (versions.size() > MAX_ARTIFACTS) throw new IOException("Resolved dependency graph exceeds " + MAX_ARTIFACTS + " artifacts.");
         closure.add(dependency.coordinate());
@@ -384,7 +394,7 @@ final class DependencyManager {
         childExclusions.addAll(edgeExclusions);
         for (PomDependency child : readPomDependencies(dependency, operation)) {
             collect(child.dependency(), childExclusions, child.exclusions(), visited, closure, versions,
-                    depth + 1, resolutionSteps, operation);
+                    directVersions, depth + 1, resolutionSteps, operation);
         }
     }
 
@@ -411,21 +421,10 @@ final class DependencyManager {
             rejectProfileDependencies(project, dependency.coordinate());
             rejectUnsupportedPomFeatures(project, dependency.coordinate());
             String packaging = text(project, "packaging");
-            if (!packaging.isEmpty() && !packaging.equals("jar")) {
+            if (!packaging.isEmpty() && !packaging.equals("jar") && !packaging.equals("bundle")) {
                 throw new IOException("POM packaging '" + packaging + "' is not supported for dependency " + dependency.coordinate() + ".");
             }
-            Map<String, String> properties = new LinkedHashMap<>();
-            Element propertyElement = child(project, "properties");
-            if (propertyElement != null) {
-                for (Element property : children(propertyElement, null)) {
-                    String name = localName(property);
-                    if (properties.putIfAbsent(name, property.getTextContent().trim()) != null) {
-                        throw new IOException("Duplicate <" + name + "> property in POM.");
-                    }
-                }
-            }
             Element parent = child(project, "parent");
-            if (parent != null) verifyNoParentRuntimeDependencies(parent, dependency, new LinkedHashSet<>(), 0, operation);
             String pomVersion = text(project, "version");
             if (pomVersion.isEmpty() && parent != null) pomVersion = text(parent, "version");
             String pomGroup = text(project, "groupId");
@@ -441,63 +440,40 @@ final class DependencyManager {
                 throw new IOException("POM coordinates " + pomGroup + ":" + pomArtifact + ":" + pomVersion
                         + " do not match requested coordinates " + dependency.coordinate() + ".");
             }
+            ParentMetadata inherited = parent == null ? ParentMetadata.empty()
+                    : readParentMetadata(parent, dependency, operation, new LinkedHashSet<>(), new LinkedHashSet<>(), 0);
+            Map<String, String> properties = new LinkedHashMap<>(inherited.properties());
+            properties.putAll(readPomProperties(child(project, "properties")));
+            if (parent != null) {
+                properties.put("project.parent.groupId", text(parent, "groupId"));
+                properties.put("project.parent.artifactId", text(parent, "artifactId"));
+                properties.put("project.parent.version", text(parent, "version"));
+            }
             properties.put("project.version", pomVersion);
             properties.put("pom.version", pomVersion);
             properties.put("project.groupId", pomGroup);
             properties.put("pom.groupId", pomGroup);
             properties.put("project.artifactId", dependency.artifactId());
             properties.put("pom.artifactId", dependency.artifactId());
+            Map<String, String> managedVersions = resolveDependencyManagement(project, dependency, properties,
+                    inherited.managedVersions(), operation, new LinkedHashSet<>(), 0);
             List<PomDependency> result = new ArrayList<>();
             Set<String> resolvedCoordinates = new LinkedHashSet<>();
+            for (PomDependency inheritedDependency : inherited.dependencies()) {
+                if (!resolvedCoordinates.add(inheritedDependency.dependency().coordinate())) {
+                    throw new IOException("Duplicate inherited dependency " + inheritedDependency.dependency().coordinate()
+                            + " in POM for " + dependency.coordinate() + ".");
+                }
+                result.add(inheritedDependency);
+            }
             Element dependencies = child(project, "dependencies");
             if (dependencies == null) {
-                operation.resolvedDependencies.put(dependency.coordinate(), List.of());
-                return List.of();
+                List<PomDependency> immutableResult = List.copyOf(result);
+                operation.resolvedDependencies.put(dependency.coordinate(), immutableResult);
+                return immutableResult;
             }
-            for (Element element : childrenOnly(dependencies, "dependency", "dependencies in POM for " + dependency.coordinate())) {
-                validateDependencyFields(element, "dependency in POM for " + dependency.coordinate());
-                String scope = interpolate(text(element, "scope"), properties);
-                if (scope.isEmpty()) scope = "compile";
-                if (scope.equals("test") || scope.equals("provided")) continue;
-                if (scope.equals("system")) throw new IOException("System-scoped dependencies are not supported in " + dependency.coordinate() + ".");
-                if (!scope.equals("compile") && !scope.equals("runtime")) {
-                    throw new IOException("Unsupported dependency scope '" + scope + "' in " + dependency.coordinate() + ".");
-                }
-                if (parseOptional(interpolate(text(element, "optional"), properties), dependency.coordinate())) continue;
-                String type = interpolate(text(element, "type"), properties);
-                if (type.isEmpty()) type = "jar";
-                if (type.equals("pom")) throw new IOException("POM-type runtime dependencies are not supported in " + dependency.coordinate() + ".");
-                if (!type.equals("jar")) throw new IOException("Unsupported runtime dependency type '" + type + "' in " + dependency.coordinate() + ".");
-                String classifier = interpolate(text(element, "classifier"), properties);
-                if (!classifier.isEmpty()) throw new IOException("Classified runtime dependencies are not supported: " + dependency.coordinate() + " -> " + classifier);
-                String groupId = interpolate(text(element, "groupId"), properties);
-                String artifactId = interpolate(text(element, "artifactId"), properties);
-                String version = interpolate(text(element, "version"), properties);
-                if (groupId.isEmpty() || artifactId.isEmpty() || version.isEmpty()) {
-                    throw new IOException("A compile/runtime dependency in " + dependency.coordinate()
-                            + " has no explicit resolvable groupId, artifactId, or version. Dependency management and Maven profiles are not supported.");
-                }
-                Dependency child;
-                try {
-                    child = Dependency.of(groupId, artifactId, version);
-                } catch (IOException e) {
-                    throw new IOException("Invalid transitive dependency declared by " + dependency.coordinate() + ": " + e.getMessage(), e);
-                }
-                if (!resolvedCoordinates.add(child.coordinate())) {
-                    throw new IOException("Duplicate dependency " + child.coordinate() + " in POM for " + dependency.coordinate() + ".");
-                }
-                Set<String> exclusions = new LinkedHashSet<>();
-                Element exclusionsElement = child(element, "exclusions");
-                if (exclusionsElement != null) {
-                    for (Element exclusion : childrenOnly(exclusionsElement, "exclusion", "exclusions in POM for " + dependency.coordinate())) {
-                        validateUniqueChildren(exclusion, "exclusion in POM for " + dependency.coordinate());
-                        String excludedGroup = interpolate(text(exclusion, "groupId"), properties);
-                        String excludedArtifact = interpolate(text(exclusion, "artifactId"), properties);
-                        exclusions.add(Dependency.parseExclusionKey(excludedGroup + ":" + excludedArtifact));
-                    }
-                }
-                result.add(new PomDependency(child, exclusions));
-            }
+            appendPomDependencies(dependencies, dependency, properties, managedVersions, result, resolvedCoordinates,
+                    "POM for " + dependency.coordinate());
             List<PomDependency> immutableResult = List.copyOf(result);
             operation.resolvedDependencies.put(dependency.coordinate(), immutableResult);
             return immutableResult;
@@ -505,6 +481,75 @@ final class DependencyManager {
             throw new IOException("Malformed or unsupported POM for " + dependency.coordinate() + ": " + e.getMessage(), e);
         } catch (Exception e) {
             throw new IOException("Could not safely parse POM for " + dependency.coordinate() + ": " + e.getMessage(), e);
+        }
+    }
+
+    private static void appendPomDependencies(Element dependencies, Dependency owner, Map<String, String> properties,
+                                              Map<String, String> managedVersions, List<PomDependency> result,
+                                              Set<String> resolvedCoordinates, String description) throws IOException {
+        for (Element element : childrenOnly(dependencies, "dependency", "dependencies in " + description)) {
+            validateDependencyFields(element, "dependency in " + description);
+            String declaredScope = interpolate(text(element, "scope"), properties);
+            String scope = declaredScope.isEmpty() ? "compile" : declaredScope;
+            if (scope.equals("test") || scope.equals("provided")) continue;
+            if (scope.equals("system")) throw new IOException("System-scoped dependencies are not supported in " + owner.coordinate() + ".");
+            if (!scope.equals("compile") && !scope.equals("runtime")) {
+                throw new IOException("Unsupported dependency scope '" + scope + "' in " + owner.coordinate() + ".");
+            }
+            String declaredOptional = interpolate(text(element, "optional"), properties);
+            if (parseOptional(declaredOptional, owner.coordinate())) continue;
+            String declaredType = interpolate(text(element, "type"), properties);
+            String type = declaredType.isEmpty() ? "jar" : declaredType;
+            if (type.equals("pom")) throw new IOException("POM-type runtime dependencies are not supported in " + owner.coordinate() + ".");
+            if (!type.equals("jar")) throw new IOException("Unsupported runtime dependency type '" + type + "' in " + owner.coordinate() + ".");
+            String classifier = interpolate(text(element, "classifier"), properties);
+            if (!classifier.isEmpty()) throw new IOException("Classified runtime dependencies are not supported: " + owner.coordinate() + " -> " + classifier);
+            String groupId = interpolate(text(element, "groupId"), properties);
+            String artifactId = interpolate(text(element, "artifactId"), properties);
+            String version = interpolate(text(element, "version"), properties);
+            String managedVersion = managedVersions.get(groupId + ":" + artifactId);
+            if (managedVersion != null && managedVersion.startsWith(UNSUPPORTED_MANAGED_ENTRY)) {
+                String unsupported = managedVersion.substring(UNSUPPORTED_MANAGED_ENTRY.length());
+                boolean canOverride = !version.isEmpty();
+                if (!unsupported.isEmpty()) {
+                    for (String field : unsupported.split(",")) {
+                        if (field.equals("scope") && declaredScope.isEmpty()) canOverride = false;
+                        else if (field.equals("type") && declaredType.isEmpty()) canOverride = false;
+                        else if (field.equals("optional") && declaredOptional.isEmpty()) canOverride = false;
+                        else if (field.equals("classifier") || field.equals("exclusions")) canOverride = false;
+                    }
+                }
+                if (!canOverride) {
+                    throw new IOException("Dependency " + groupId + ":" + artifactId + " in " + owner.coordinate()
+                            + " uses dependency-management metadata whose semantics jnew cannot safely apply.");
+                }
+                managedVersion = null;
+            }
+            if (version.isEmpty() && managedVersion != null) version = managedVersion;
+            if (groupId.isEmpty() || artifactId.isEmpty() || version.isEmpty()) {
+                throw new IOException("A compile/runtime dependency in " + owner.coordinate()
+                        + " has no explicit resolvable groupId, artifactId, or version; the available dependency-management metadata is insufficient.");
+            }
+            Dependency child;
+            try {
+                child = Dependency.of(groupId, artifactId, version);
+            } catch (IOException e) {
+                throw new IOException("Invalid transitive dependency declared by " + owner.coordinate() + ": " + e.getMessage(), e);
+            }
+            if (!resolvedCoordinates.add(child.coordinate())) {
+                throw new IOException("Duplicate dependency " + child.coordinate() + " in " + description + ".");
+            }
+            Set<String> exclusions = new LinkedHashSet<>();
+            Element exclusionsElement = child(element, "exclusions");
+            if (exclusionsElement != null) {
+                for (Element exclusion : childrenOnly(exclusionsElement, "exclusion", "exclusions in " + description)) {
+                    validateUniqueChildren(exclusion, "exclusion in " + description);
+                    String excludedGroup = interpolate(text(exclusion, "groupId"), properties);
+                    String excludedArtifact = interpolate(text(exclusion, "artifactId"), properties);
+                    exclusions.add(Dependency.parseExclusionKey(excludedGroup + ":" + excludedArtifact));
+                }
+            }
+            result.add(new PomDependency(child, exclusions));
         }
     }
 
@@ -643,8 +688,13 @@ final class DependencyManager {
         Element profiles = child(project, "profiles");
         for (Element profile : childrenOnly(profiles, "profile", "profiles in POM for " + description)) {
             validateUniqueChildren(profile, "profile in POM for " + description);
-            if (child(profile, "dependencies") != null || child(profile, "dependencyManagement") != null) {
-                throw new IOException("POM for " + description + " declares dependencies in Maven profiles, which jnew does not support.");
+            boolean declaresDependencies = child(profile, "dependencies") != null
+                    || child(profile, "dependencyManagement") != null;
+            Element activation = child(profile, "activation");
+            if (activation != null) validateUniqueChildren(activation, "profile activation in POM for " + description);
+            if (declaresDependencies && activation != null) {
+                throw new IOException("POM for " + description
+                        + " declares dependencies in an activated or conditional Maven profile, which jnew does not support.");
             }
         }
     }
@@ -695,16 +745,8 @@ final class DependencyManager {
             for (Element managed : childrenOnly(managedDependencies, "dependency",
                     "dependencyManagement in POM for " + description)) {
                 validateDependencyFields(managed, "dependencyManagement in POM for " + description);
-                String scope = text(managed, "scope");
-                String type = text(managed, "type");
-                if (scope.equals("import") || type.equals("pom")) {
-                    throw new IOException("POM for " + description + " imports a dependency-management BOM, which jnew does not support.");
-                }
-                try {
-                    Dependency.of(text(managed, "groupId"), text(managed, "artifactId"), text(managed, "version"));
-                } catch (IOException e) {
-                    throw new IOException("POM for " + description
-                            + " has unresolved or unsupported dependencyManagement coordinates; managed dependency versions are not applied.", e);
+                if (text(managed, "groupId").isEmpty() || text(managed, "artifactId").isEmpty()) {
+                    throw new IOException("POM for " + description + " has an incomplete dependencyManagement entry.");
                 }
             }
         }
@@ -714,9 +756,149 @@ final class DependencyManager {
         }
     }
 
+    private static Map<String, String> resolveDependencyManagement(Element project, Dependency owner,
+                                                                   Map<String, String> properties,
+                                                                   Map<String, String> inheritedVersions,
+                                                                   RestoreOperation operation,
+                                                                   Set<String> visitedBoms, int depth) throws IOException {
+        if (depth > MAX_DEPENDENCY_DEPTH) throw new IOException("Dependency-management BOM imports exceed the supported depth for " + owner.coordinate() + ".");
+        Element management = child(project, "dependencyManagement");
+        if (management == null) return inheritedVersions;
+        validateUniqueChildren(management, "dependencyManagement for " + owner.coordinate());
+        childrenOnly(management, "dependencies", "dependencyManagement for " + owner.coordinate());
+        Element managedDependencies = child(management, "dependencies");
+        List<Element> entries = childrenOnly(managedDependencies, "dependency", "dependencyManagement for " + owner.coordinate());
+        Map<String, String> importedVersions = new LinkedHashMap<>();
+        Set<String> ambiguousVersions = new LinkedHashSet<>();
+        for (Element managed : entries) {
+            validateDependencyFields(managed, "dependencyManagement for " + owner.coordinate());
+            String scope = interpolate(text(managed, "scope"), properties);
+            String type = interpolate(text(managed, "type"), properties);
+            if (scope.equals("import") && type.equals("pom")) {
+                if (!text(managed, "classifier").isEmpty() || !text(managed, "optional").isEmpty()
+                        || child(managed, "exclusions") != null) {
+                    throw new IOException("POM for " + owner.coordinate() + " declares unsupported fields on a BOM import.");
+                }
+                Dependency bom;
+                try {
+                    bom = Dependency.of(interpolate(text(managed, "groupId"), properties),
+                            interpolate(text(managed, "artifactId"), properties),
+                            interpolate(text(managed, "version"), properties));
+                } catch (IOException e) {
+                    throw new IOException("POM for " + owner.coordinate() + " has an unresolved or unsupported BOM coordinate.", e);
+                }
+                Map<String, String> imported = readBomManagedVersions(bom, operation, visitedBoms, depth + 1);
+                for (Map.Entry<String, String> entry : imported.entrySet()) {
+                    if (ambiguousVersions.contains(entry.getKey())) continue;
+                    String previous = importedVersions.putIfAbsent(entry.getKey(), entry.getValue());
+                    if (previous != null && !previous.equals(entry.getValue())) {
+                        importedVersions.remove(entry.getKey());
+                        ambiguousVersions.add(entry.getKey());
+                    }
+                }
+            } else if (scope.equals("import")) {
+                throw new IOException("POM for " + owner.coordinate() + " uses an unsupported dependency-management import.");
+            }
+        }
 
-    private static void verifyNoParentRuntimeDependencies(Element parent, Dependency dependency,
-                                                          Set<String> visited, int depth, RestoreOperation operation) throws IOException {
+        Map<String, String> result = new LinkedHashMap<>(inheritedVersions);
+        result.putAll(importedVersions);
+        for (String ambiguous : ambiguousVersions) result.put(ambiguous, UNSUPPORTED_MANAGED_ENTRY);
+        if (result.size() > MAX_MANAGED_DEPENDENCIES) {
+            throw new IOException("Dependency management for " + owner.coordinate() + " exceeds "
+                    + MAX_MANAGED_DEPENDENCIES + " entries.");
+        }
+        for (Element managed : entries) {
+            String scope = interpolate(text(managed, "scope"), properties);
+            String type = interpolate(text(managed, "type"), properties);
+            if (scope.equals("import") && type.equals("pom")) continue;
+            String groupId = interpolate(text(managed, "groupId"), properties);
+            String artifactId = interpolate(text(managed, "artifactId"), properties);
+            String key = groupId + ":" + artifactId;
+            String version = interpolate(text(managed, "version"), properties);
+            String optional = interpolate(text(managed, "optional"), properties);
+            String classifier = interpolate(text(managed, "classifier"), properties);
+            Set<String> unsupported = new LinkedHashSet<>();
+            if (!type.isEmpty() && !type.equals("jar")) unsupported.add("type");
+            if (!scope.isEmpty() && !scope.equals("compile") && !scope.equals("runtime")) unsupported.add("scope");
+            if (optional.equalsIgnoreCase("true")) unsupported.add("optional");
+            if (!classifier.isEmpty()) unsupported.add("classifier");
+            if (child(managed, "exclusions") != null) unsupported.add("exclusions");
+            if (!unsupported.isEmpty()) {
+                result.put(key, UNSUPPORTED_MANAGED_ENTRY + String.join(",", unsupported));
+                continue;
+            }
+            if (version.isEmpty()) continue;
+            Dependency coordinate;
+            try {
+                coordinate = Dependency.of(groupId, artifactId, version);
+            } catch (IOException e) {
+                throw new IOException("POM for " + owner.coordinate() + " has invalid dependency-management coordinates.", e);
+            }
+            result.put(coordinate.key(), coordinate.version());
+            if (result.size() > MAX_MANAGED_DEPENDENCIES) {
+                throw new IOException("Dependency management for " + owner.coordinate() + " exceeds "
+                        + MAX_MANAGED_DEPENDENCIES + " entries.");
+            }
+        }
+        return Map.copyOf(result);
+    }
+
+    private static Map<String, String> readBomManagedVersions(Dependency bom, RestoreOperation operation,
+                                                              Set<String> visitedBoms, int depth) throws IOException {
+        if (depth > MAX_DEPENDENCY_DEPTH) throw new IOException("BOM import chain exceeds the supported depth at " + bom.coordinate() + ".");
+        Map<String, String> cached = operation.bomManagedVersions.get(bom.coordinate());
+        if (cached != null) return cached;
+        if (!visitedBoms.add(bom.coordinate())) throw new IOException("Dependency-management BOM import cycle detected at " + bom.coordinate() + ".");
+        try {
+            byte[] bytes = downloadVerifiedBytes(bom.repositoryPath("pom"), MAX_POM_BYTES,
+                    "dependency-management BOM " + bom.coordinate(), operation);
+            Element project = parsePomDocument(bytes, bom.coordinate());
+            validateUniqueChildren(project, "project in dependency-management BOM " + bom.coordinate());
+            rejectProfileDependencies(project, bom.coordinate());
+            rejectUnsupportedPomFeatures(project, bom.coordinate());
+            Element parent = child(project, "parent");
+            String actualGroup = text(project, "groupId");
+            String actualVersion = text(project, "version");
+            if (actualGroup.isEmpty() && parent != null) actualGroup = text(parent, "groupId");
+            if (actualVersion.isEmpty() && parent != null) actualVersion = text(parent, "version");
+            String actualArtifact = text(project, "artifactId");
+            if (!bom.groupId().equals(actualGroup) || !bom.artifactId().equals(actualArtifact)
+                    || !bom.version().equals(actualVersion)) {
+                throw new IOException("BOM POM coordinates " + actualGroup + ":" + actualArtifact + ":" + actualVersion
+                        + " do not match requested BOM " + bom.coordinate() + ".");
+            }
+            String packaging = text(project, "packaging");
+            if (!packaging.isEmpty() && !packaging.equals("pom")) {
+                throw new IOException("Dependency-management BOM " + bom.coordinate() + " has unsupported packaging '" + packaging + "'.");
+            }
+            ParentMetadata inherited = parent == null ? ParentMetadata.empty()
+                    : readParentMetadata(parent, bom, operation, new LinkedHashSet<>(), visitedBoms, depth + 1);
+            Map<String, String> properties = new LinkedHashMap<>(inherited.properties());
+            properties.putAll(readPomProperties(child(project, "properties")));
+            if (parent != null) {
+                properties.put("project.parent.groupId", text(parent, "groupId"));
+                properties.put("project.parent.artifactId", text(parent, "artifactId"));
+                properties.put("project.parent.version", text(parent, "version"));
+            }
+            properties.put("project.version", actualVersion);
+            properties.put("pom.version", actualVersion);
+            properties.put("project.groupId", actualGroup);
+            properties.put("pom.groupId", actualGroup);
+            properties.put("project.artifactId", actualArtifact);
+            properties.put("pom.artifactId", actualArtifact);
+            Map<String, String> result = resolveDependencyManagement(project, bom, properties,
+                    inherited.managedVersions(), operation, visitedBoms, depth + 1);
+            operation.bomManagedVersions.put(bom.coordinate(), result);
+            return result;
+        } finally {
+            visitedBoms.remove(bom.coordinate());
+        }
+    }
+
+
+    private static ParentMetadata readParentMetadata(Element parent, Dependency dependency, RestoreOperation operation,
+                                                     Set<String> visited, Set<String> visitedBoms, int depth) throws IOException {
         if (depth >= MAX_DEPENDENCY_DEPTH) throw new IOException("POM parent chain exceeds the supported depth for " + dependency.coordinate() + ".");
         String groupId = text(parent, "groupId");
         String artifactId = text(parent, "artifactId");
@@ -730,63 +912,74 @@ final class DependencyManager {
         } catch (IOException e) {
             throw new IOException("POM for " + dependency.coordinate() + " has unsupported parent coordinates: " + e.getMessage(), e);
         }
+        ParentMetadata cached = operation.parentMetadata.get(parentDependency.coordinate());
+        if (cached != null) return cached;
         if (!visited.add(parentDependency.coordinate())) throw new IOException("POM parent cycle detected while resolving " + dependency.coordinate() + ".");
-        if (operation.verifiedParentPoms.contains(parentDependency.coordinate())) return;
-        byte[] bytes = downloadVerifiedBytes(parentDependency.repositoryPath("pom"), MAX_POM_BYTES,
-                "parent POM " + parentDependency.coordinate(), operation);
-        Element parentProject;
         try {
-            parentProject = parsePomDocument(bytes, parentDependency.coordinate());
+            byte[] bytes = downloadVerifiedBytes(parentDependency.repositoryPath("pom"), MAX_POM_BYTES,
+                    "parent POM " + parentDependency.coordinate(), operation);
+            Element parentProject = parsePomDocument(bytes, parentDependency.coordinate());
             validateUniqueChildren(parentProject, "project in parent POM " + parentDependency.coordinate());
-            Element parentProperties = child(parentProject, "properties");
-            if (parentProperties != null) validateUniqueChildren(parentProperties, "properties in parent POM " + parentDependency.coordinate());
             rejectProfileDependencies(parentProject, parentDependency.coordinate());
             rejectUnsupportedPomFeatures(parentProject, parentDependency.coordinate());
+            String actualArtifact = text(parentProject, "artifactId");
+            Element grandparent = child(parentProject, "parent");
+            String actualGroup = text(parentProject, "groupId");
+            if (actualGroup.isEmpty() && grandparent != null) actualGroup = text(grandparent, "groupId");
+            String actualVersion = text(parentProject, "version");
+            if (actualVersion.isEmpty() && grandparent != null) actualVersion = text(grandparent, "version");
+            if (!parentDependency.artifactId().equals(actualArtifact)
+                    || !parentDependency.groupId().equals(actualGroup)
+                    || !parentDependency.version().equals(actualVersion)) {
+                throw new IOException("Parent POM coordinates " + actualGroup + ":" + actualArtifact + ":" + actualVersion
+                        + " do not match requested parent " + parentDependency.coordinate() + ".");
+            }
+
+            String packaging = text(parentProject, "packaging");
+            if (!packaging.isEmpty() && !packaging.equals("pom")) {
+                throw new IOException("Parent POM " + parentDependency.coordinate() + " has unsupported packaging '" + packaging + "'.");
+            }
+
+            ParentMetadata ancestor = grandparent == null ? ParentMetadata.empty()
+                    : readParentMetadata(grandparent, dependency, operation, visited, visitedBoms, depth + 1);
+            Map<String, String> properties = new LinkedHashMap<>(ancestor.properties());
+            properties.putAll(readPomProperties(child(parentProject, "properties")));
+            if (grandparent != null) {
+                properties.put("project.parent.groupId", text(grandparent, "groupId"));
+                properties.put("project.parent.artifactId", text(grandparent, "artifactId"));
+                properties.put("project.parent.version", text(grandparent, "version"));
+            }
+            properties.put("project.version", actualVersion);
+            properties.put("pom.version", actualVersion);
+            properties.put("project.groupId", actualGroup);
+            properties.put("pom.groupId", actualGroup);
+            properties.put("project.artifactId", actualArtifact);
+            properties.put("pom.artifactId", actualArtifact);
+            Map<String, String> managedVersions = resolveDependencyManagement(parentProject, parentDependency,
+                    properties, ancestor.managedVersions(), operation, visitedBoms, depth + 1);
+
+            List<PomDependency> result = new ArrayList<>();
+            Set<String> resolvedCoordinates = new LinkedHashSet<>();
+            for (PomDependency inherited : ancestor.dependencies()) {
+                if (!resolvedCoordinates.add(inherited.dependency().coordinate())) {
+                    throw new IOException("Duplicate inherited dependency " + inherited.dependency().coordinate()
+                            + " in parent POM " + parentDependency.coordinate() + ".");
+                }
+                result.add(inherited);
+            }
+            Element dependencies = child(parentProject, "dependencies");
+            if (dependencies != null) {
+                appendPomDependencies(dependencies, parentDependency, properties, managedVersions, result,
+                        resolvedCoordinates, "parent POM " + parentDependency.coordinate());
+            }
+            ParentMetadata metadata = new ParentMetadata(List.copyOf(result), Map.copyOf(properties), managedVersions);
+            operation.parentMetadata.put(parentDependency.coordinate(), metadata);
+            return metadata;
         } catch (IOException e) {
             throw new IOException("Malformed or unsupported parent POM for " + parentDependency.coordinate() + ": " + e.getMessage(), e);
+        } finally {
+            visited.remove(parentDependency.coordinate());
         }
-        Element dependencies;
-        try {
-            dependencies = child(parentProject, "dependencies");
-        } catch (IOException e) {
-            throw new IOException("Malformed parent POM for " + parentDependency.coordinate() + ": " + e.getMessage(), e);
-        }
-        String actualArtifact = text(parentProject, "artifactId");
-        Element grandparent = child(parentProject, "parent");
-        String actualGroup = text(parentProject, "groupId");
-        if (actualGroup.isEmpty() && grandparent != null) actualGroup = text(grandparent, "groupId");
-        String actualVersion = text(parentProject, "version");
-        if (actualVersion.isEmpty() && grandparent != null) actualVersion = text(grandparent, "version");
-        if (!parentDependency.artifactId().equals(actualArtifact)
-                || !parentDependency.groupId().equals(actualGroup)
-                || !parentDependency.version().equals(actualVersion)) {
-            throw new IOException("Parent POM coordinates " + actualGroup + ":" + actualArtifact + ":" + actualVersion
-                    + " do not match requested parent " + parentDependency.coordinate() + ".");
-        }
-        String packaging = text(parentProject, "packaging");
-        if (!packaging.isEmpty() && !packaging.equals("pom")) {
-            throw new IOException("Parent POM " + parentDependency.coordinate() + " has unsupported packaging '" + packaging + "'.");
-        }
-        for (Element inherited : childrenOnly(dependencies, "dependency", "dependencies in parent POM " + parentDependency.coordinate())) {
-            validateDependencyFields(inherited, "dependency in parent POM " + parentDependency.coordinate());
-            Element exclusions = child(inherited, "exclusions");
-            for (Element exclusion : childrenOnly(exclusions, "exclusion", "exclusions in parent POM " + parentDependency.coordinate())) {
-                validateUniqueChildren(exclusion, "exclusion in parent POM " + parentDependency.coordinate());
-            }
-            String scope = text(inherited, "scope");
-            if (scope.isEmpty()) scope = "compile";
-            if (scope.equals("test") || scope.equals("provided")) continue;
-            if (scope.equals("system")) throw new IOException("Parent POM " + parentDependency.coordinate() + " uses unsupported system scope.");
-            if (!scope.equals("compile") && !scope.equals("runtime")) {
-                throw new IOException("Parent POM " + parentDependency.coordinate() + " uses unsupported dependency scope '" + scope + "'.");
-            }
-            if (parseOptional(text(inherited, "optional"), parentDependency.coordinate())) continue;
-            throw new IOException("POM for " + dependency.coordinate() + " inherits compile/runtime dependencies from parent "
-                    + parentDependency.coordinate() + "; inherited runtime dependencies are not supported.");
-        }
-        if (grandparent != null) verifyNoParentRuntimeDependencies(grandparent, dependency, visited, depth + 1, operation);
-        operation.verifiedParentPoms.add(parentDependency.coordinate());
-        operation.resolvedDependencies.putIfAbsent(parentDependency.coordinate(), List.of());
     }
 
     private static String interpolate(String value, Map<String, String> properties) throws IOException {
@@ -798,6 +991,9 @@ final class DependencyManager {
             while (matcher.find()) {
                 String replacement = properties.get(matcher.group(1));
                 if (replacement == null) throw new IOException("POM uses an unsupported unresolved property ${" + matcher.group(1) + "}.");
+                if (replacement.equals(AMBIGUOUS_PROPERTY)) {
+                    throw new IOException("POM uses ambiguous duplicate property ${" + matcher.group(1) + "}.");
+                }
                 matcher.appendReplacement(expanded, Matcher.quoteReplacement(replacement));
                 changed = true;
             }
@@ -807,6 +1003,16 @@ final class DependencyManager {
         }
         if (PROPERTY.matcher(result).find()) throw new IOException("POM property expansion exceeded the supported depth.");
         return result.trim();
+    }
+
+    private static Map<String, String> readPomProperties(Element properties) {
+        Map<String, String> values = new LinkedHashMap<>();
+        for (Element property : children(properties, null)) {
+            String name = localName(property);
+            if (values.containsKey(name)) values.put(name, AMBIGUOUS_PROPERTY);
+            else values.put(name, property.getTextContent().trim());
+        }
+        return values;
     }
 
     private static String text(Element parent, String name) throws IOException {
@@ -1951,7 +2157,8 @@ final class DependencyManager {
                 "Dependency restore exceeded the aggregate expanded JAR limit of "
                         + MAX_RESTORE_EXPANDED_JAR_BYTES + " bytes.");
         private final Map<String, List<PomDependency>> resolvedDependencies = new LinkedHashMap<>();
-        private final Set<String> verifiedParentPoms = new LinkedHashSet<>();
+        private final Map<String, ParentMetadata> parentMetadata = new LinkedHashMap<>();
+        private final Map<String, Map<String, String>> bomManagedVersions = new LinkedHashMap<>();
         private int requests;
         private long downloadedBytes;
         private long cacheBytes;
@@ -2039,6 +2246,10 @@ final class DependencyManager {
 
     private record LockedRoot(String version, List<String> artifacts) { }
     private record PomDependency(Dependency dependency, Set<String> exclusions) { }
+    private record ParentMetadata(List<PomDependency> dependencies, Map<String, String> properties,
+                                  Map<String, String> managedVersions) {
+        static ParentMetadata empty() { return new ParentMetadata(List.of(), Map.of(), Map.of()); }
+    }
     private record ResolvedGraph(Map<String, LockedRoot> roots, Map<String, String> artifacts) { }
     private record RemoteResponse(int status, byte[] bytes) { }
     private record DownloadResult(long bytes, String sha256) { }

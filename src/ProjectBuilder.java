@@ -1,8 +1,10 @@
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
@@ -16,11 +18,16 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public final class ProjectBuilder {
     private static final long COMPILER_GRACEFUL_TERMINATION_MILLIS = 1_000;
@@ -28,6 +35,14 @@ public final class ProjectBuilder {
     private static final String MANAGED_RESOURCES_FILE = ".jnew-managed-resources";
     private static final String MANAGED_RESOURCES_HEADER = "jnew-managed-resources-v1\n";
     private static final long MAX_MANAGED_RESOURCES_FILE_BYTES = 16L * 1024 * 1024;
+    private static final int MAX_COMPILER_OUTPUT_BYTES = 1024 * 1024;
+    private static final Pattern COMPILER_DIAGNOSTIC = Pattern.compile(
+            "^(.+\\.java):(\\d+)(?::(\\d+))?:\\s+(error|warning):\\s+(.+)$");
+    private static final Pattern MISSING_JTE_PACKAGE = Pattern.compile(
+            "package (gg\\.jte(?:\\.[\\w$]+)*) does not exist");
+    private static final Pattern MISSING_CLASS = Pattern.compile("(?m)^\\s*symbol:\\s+class\\s+([\\w$]+)\\s*$");
+    private static final Pattern JTE_IMPORT = Pattern.compile(
+            "(?m)^\\s*import\\s+(?:static\\s+)?gg\\.jte(?:\\.[\\w$]+)*\\.([A-Za-z_$][\\w$]*)\\s*;");
 
     private ProjectBuilder() { }
 
@@ -95,6 +110,7 @@ public final class ProjectBuilder {
         Path stagedSources = stagingRoot.resolve("sources");
         Path staging = stagingRoot.resolve("classes");
         DependencyManager.StagedClassPath dependencyClassPath = null;
+        CompilerOutputCapture compilerOutput = null;
         boolean retainBuildStaging = false;
 
         try {
@@ -123,7 +139,8 @@ public final class ProjectBuilder {
             for (Path source : stagedSourceFiles) command.add(source.toString());
             System.out.println("Building " + sources.size() + " Java source file(s)...");
             dependencyClassPath.verify();
-            compiler = new ProcessBuilder(command).inheritIO().start();
+            compiler = new ProcessBuilder(command).redirectErrorStream(true).start();
+            compilerOutput = new CompilerOutputCapture(compiler);
             dependencyClassPath.trackProcess(compiler);
             if (!compiler.waitFor(10, java.util.concurrent.TimeUnit.MINUTES)) {
                 ProjectRunner.ProcessTermination termination = stopProcess(compiler);
@@ -135,9 +152,13 @@ public final class ProjectBuilder {
                 return CommandParser.error(message, "Reduce the project size or complexity and try again.");
             }
             int result = compiler.exitValue();
+            String compilerText = compilerOutput.finish();
             if (result != 0) {
+                if (reportMissingJteDependency(compilerText, stagedSourceFiles)) return 2;
+                if (!compilerText.isBlank()) System.err.print(compilerText);
                 return CommandParser.error("Compilation failed (javac exit code " + result + ").", "Fix the compiler errors above and run 'jnew build' again.");
             }
+            if (!compilerText.isBlank()) System.out.print(compilerText);
             if (existingBuild != null) preserveNonClassFiles(existingBuild, staging, previousManagedResources);
             Map<String, String> managedResources = stageResources(sourceDir, sourceTree.files(), staging);
             writeManagedResources(staging, managedResources);
@@ -495,6 +516,147 @@ public final class ProjectBuilder {
             deleteTreeNoFollow(backup);
         } catch (IOException e) {
             System.err.println("Warning: build succeeded, but old build backup remains at '" + backup + "': " + e.getMessage());
+        }
+    }
+
+    private static boolean reportMissingJteDependency(String compilerText, List<Path> sources) {
+        List<String> blocks = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        StringBuilder prefix = new StringBuilder();
+        for (String line : compilerText.split("\\R", -1)) {
+            if (COMPILER_DIAGNOSTIC.matcher(line).matches()) {
+                if (current.length() > 0) blocks.add(current.toString());
+                current.setLength(0);
+                current.append(line).append(System.lineSeparator());
+            } else if (current.length() == 0) {
+                prefix.append(line).append(System.lineSeparator());
+            } else {
+                current.append(line).append(System.lineSeparator());
+            }
+        }
+        if (current.length() > 0) blocks.add(current.toString());
+
+        boolean missingJtePackage = blocks.stream().anyMatch(ProjectBuilder::isMissingJtePackageDiagnostic);
+        if (!missingJtePackage) return false;
+
+        TreeSet<String> locations = new TreeSet<>();
+        List<String> remaining = new ArrayList<>();
+        Map<Path, Set<String>> importedTypes = new HashMap<>();
+        for (String block : blocks) {
+            String header = block.lines().findFirst().orElse("");
+            Matcher diagnostic = COMPILER_DIAGNOSTIC.matcher(header);
+            if (!diagnostic.matches() || !diagnostic.group(4).equals("error")) {
+                remaining.add(block);
+                continue;
+            }
+            String description = diagnostic.group(5);
+            boolean missingJte = isMissingJtePackage(description);
+            if (!missingJte && description.equals("cannot find symbol")) {
+                Matcher missingClass = MISSING_CLASS.matcher(block);
+                Path source = findDiagnosticSource(diagnostic.group(1), sources);
+                if (source != null && missingClass.find()) {
+                    Set<String> imports = importedTypes.computeIfAbsent(source, ProjectBuilder::readJteImports);
+                    missingJte = imports.contains(missingClass.group(1));
+                }
+            }
+            if (missingJte) {
+                String location = Path.of(diagnostic.group(1)).getFileName() + ":" + diagnostic.group(2);
+                if (diagnostic.group(3) != null) location += ":" + diagnostic.group(3);
+                locations.add(location);
+            } else {
+                remaining.add(block);
+            }
+        }
+
+        if (locations.isEmpty()) return false;
+        System.err.println("Build failed.");
+        System.err.println();
+        System.err.println("Missing dependencies:");
+        System.err.println("  - gg.jte (JTE)");
+        System.err.println("    referenced at " + String.join(", ", locations));
+        System.err.println();
+        System.err.println("Run 'jnew restore' to resolve dependencies.");
+        String otherDiagnostics = prefix + String.join("", remaining);
+        if (!otherDiagnostics.isBlank()) {
+            System.err.println();
+            System.err.println("Other compiler diagnostics:");
+            System.err.print(otherDiagnostics);
+        }
+        return true;
+    }
+
+    private static boolean isMissingJtePackageDiagnostic(String block) {
+        String header = block.lines().findFirst().orElse("");
+        Matcher diagnostic = COMPILER_DIAGNOSTIC.matcher(header);
+        return diagnostic.matches() && diagnostic.group(4).equals("error")
+                && isMissingJtePackage(diagnostic.group(5));
+    }
+
+    private static boolean isMissingJtePackage(String description) {
+        Matcher missingPackage = MISSING_JTE_PACKAGE.matcher(description);
+        return missingPackage.matches() && Set.of("gg.jte", "gg.jte.output", "gg.jte.resolve")
+                .contains(missingPackage.group(1));
+    }
+
+    private static Path findDiagnosticSource(String diagnosticPath, List<Path> sources) {
+        try {
+            Path requested = Path.of(diagnosticPath).toAbsolutePath().normalize();
+            for (Path source : sources) {
+                Path normalized = source.toAbsolutePath().normalize();
+                if (normalized.equals(requested)
+                        || System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win")
+                        && normalized.toString().equalsIgnoreCase(requested.toString())) return source;
+            }
+        } catch (RuntimeException ignored) {
+            // Unrecognized javac paths remain visible in the original diagnostics.
+        }
+        return null;
+    }
+
+    private static Set<String> readJteImports(Path source) {
+        try {
+            Matcher matcher = JTE_IMPORT.matcher(Files.readString(source, StandardCharsets.UTF_8));
+            java.util.Set<String> imports = new java.util.HashSet<>();
+            while (matcher.find()) imports.add(matcher.group(1));
+            return imports;
+        } catch (IOException e) {
+            return java.util.Set.of();
+        }
+    }
+
+    private static final class CompilerOutputCapture {
+        private final ByteArrayOutputStream output = new ByteArrayOutputStream();
+        private final Thread reader;
+        private volatile IOException failure;
+        private volatile boolean truncated;
+
+        private CompilerOutputCapture(Process process) {
+            reader = new Thread(() -> capture(process), "jnew-javac-output");
+            reader.setDaemon(true);
+            reader.start();
+        }
+
+        private void capture(Process process) {
+            try (InputStream input = process.getInputStream()) {
+                byte[] buffer = new byte[8_192];
+                int read;
+                while ((read = input.read(buffer)) != -1) {
+                    int remaining = MAX_COMPILER_OUTPUT_BYTES - output.size();
+                    if (remaining > 0) output.write(buffer, 0, Math.min(remaining, read));
+                    if (read > remaining) truncated = true;
+                }
+            } catch (IOException e) {
+                failure = e;
+            }
+        }
+
+        private String finish() throws IOException, InterruptedException {
+            reader.join(5_000);
+            if (reader.isAlive()) throw new IOException("Timed out while reading javac diagnostics.");
+            if (failure != null) throw failure;
+            String text = output.toString(Charset.defaultCharset());
+            if (truncated) text += System.lineSeparator() + "[javac output truncated at 1 MiB]";
+            return text;
         }
     }
 

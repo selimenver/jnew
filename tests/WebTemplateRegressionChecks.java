@@ -5,6 +5,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -18,12 +19,14 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -44,6 +47,7 @@ public final class WebTemplateRegressionChecks {
             checkDiscovery(workspace);
             checkManagedResources(workspace);
             checkExistingTemplates(workspace);
+            checkCompilerDiagnostics(workspace);
             Path webProject = generate(workspace, "MyWebsite", false);
             Path gitProject = generate(workspace, "GitWebsite", true);
             checkGeneratedProject(webProject);
@@ -53,7 +57,6 @@ public final class WebTemplateRegressionChecks {
             DependencyManager.configureForTests(cache, MAVEN_CENTRAL);
             checkRestoreAndBuild(webProject);
             checkHttpWebsite(webProject);
-            checkExecutorSaturation(webProject);
             checkJnewRun(webProject);
         } finally {
             DependencyManager.configureForTests(null, null);
@@ -64,7 +67,7 @@ public final class WebTemplateRegressionChecks {
 
     private static void checkDiscovery(Path workspace) throws Exception {
         Captured list = runMain(workspace, "list");
-        require(list.exitCode() == 0 && list.output().contains("web      - Loopback JTE website"),
+        require(list.exitCode() == 0 && list.output().contains("web      - Loopback Vaadin website"),
                 "The web template was not included in template discovery.");
         Captured help = runMain(workspace, "new", "--help");
         require(help.exitCode() == 0 && help.output().contains("new <console|library|web>"),
@@ -83,6 +86,69 @@ public final class WebTemplateRegressionChecks {
         Path library = generate(workspace, "LibraryStillWorks", false, "library");
         require(Files.exists(library.resolve(Path.of("src", "LibraryStillWorks.java"))), "Library template generation changed unexpectedly.");
         require(ProjectBuilder.build(library) == 0, "The existing library template no longer builds.");
+    }
+
+    private static void checkCompilerDiagnostics(Path workspace) throws Exception {
+        Path missingDependencyProject = workspace.resolve("missing-jte-diagnostic");
+        Files.createDirectories(missingDependencyProject.resolve("src"));
+        Files.writeString(missingDependencyProject.resolve("jnew.json"), "{\"name\":\"MissingJte\"}\n");
+        Files.writeString(missingDependencyProject.resolve(Path.of("src", "Main.java")), """
+                import gg.jte.ContentType;
+                import gg.jte.TemplateEngine;
+                import gg.jte.output.StringOutput;
+                import gg.jte.resolve.ResourceCodeResolver;
+
+                public class Main {
+                    private TemplateEngine engine;
+                    private ContentType contentType;
+                    private StringOutput output;
+                    private ResourceCodeResolver resolver;
+                    private UnknownApplicationType unrelated;
+                }
+                """);
+        BuildCapture missingDependency = captureBuild(missingDependencyProject);
+        require(missingDependency.exitCode() != 0
+                        && missingDependency.output().contains("Missing dependencies:")
+                        && missingDependency.output().contains("gg.jte (JTE)")
+                        && missingDependency.output().contains("Main.java:")
+                        && missingDependency.output().contains("Run 'jnew restore'"),
+                "A missing JTE classpath was not summarized with an actionable restore instruction: "
+                        + missingDependency.output());
+        require(!missingDependency.output().contains("package gg.jte")
+                        && missingDependency.output().indexOf("Missing dependencies:")
+                        == missingDependency.output().lastIndexOf("Missing dependencies:")
+                        && missingDependency.output().contains("Other compiler diagnostics:")
+                        && missingDependency.output().contains("UnknownApplicationType"),
+                "JTE diagnostics were not grouped or the unrelated compiler error was hidden: "
+                        + missingDependency.output());
+
+        Path syntaxProject = workspace.resolve("syntax-error-diagnostic");
+        Files.createDirectories(syntaxProject.resolve("src"));
+        Files.writeString(syntaxProject.resolve(Path.of("src", "Main.java")),
+                "public class Main { void invalid() { int value = ; } }\n");
+        BuildCapture syntaxError = captureBuild(syntaxProject);
+        require(syntaxError.exitCode() != 0 && syntaxError.output().contains("Main.java:")
+                        && syntaxError.output().contains("error:")
+                        && syntaxError.output().contains("Compilation failed")
+                        && !syntaxError.output().contains("Missing dependencies:"),
+                "An ordinary Java syntax error was hidden or mislabeled as a missing dependency: "
+                        + syntaxError.output());
+    }
+
+    private static BuildCapture captureBuild(Path project) throws Exception {
+        PrintStream originalOut = System.out;
+        PrintStream originalErr = System.err;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        int exitCode;
+        try (PrintStream output = new PrintStream(captured, true, StandardCharsets.UTF_8)) {
+            System.setOut(output);
+            System.setErr(output);
+            exitCode = ProjectBuilder.build(project);
+        } finally {
+            System.setOut(originalOut);
+            System.setErr(originalErr);
+        }
+        return new BuildCapture(exitCode, captured.toString(StandardCharsets.UTF_8));
     }
 
     private static void checkManagedResources(Path workspace) throws Exception {
@@ -181,6 +247,10 @@ public final class WebTemplateRegressionChecks {
         Captured result = runMain(workspace, arguments.toArray(String[]::new));
         require(result.exitCode() == 0 && result.output().contains("Created " + template + " project"),
                 "jnew new " + template + " failed: " + result.output());
+        if (template.equals("web")) {
+            require(result.output().contains("run 'jnew restore' before building or running"),
+                    "Web project creation did not explain that Vaadin dependencies must be restored.");
+        }
         Path project = workspace.resolve(name);
         require(Files.isDirectory(project), "Template generation did not publish the requested project directory.");
         return project;
@@ -188,24 +258,46 @@ public final class WebTemplateRegressionChecks {
 
     private static void checkGeneratedProject(Path project) throws IOException {
         for (Path relative : List.of(Path.of("jnew.json"), Path.of("src", "Main.java"),
-                Path.of("src", "templates", "index.kte"), Path.of("src", "public", "static", "style.css"),
-                Path.of("src", "public", "static", "app.js"), Path.of(".gitignore"), Path.of("README.md"))) {
+                Path.of("src", "CounterView.java"), Path.of("frontend", "index.html"),
+                Path.of(".gitignore"), Path.of("README.md"))) {
             require(Files.isRegularFile(project.resolve(relative)), "Generated web project is missing " + relative + ".");
         }
+        require(!Files.exists(project.resolve(Path.of("src", "templates", "index.kte")))
+                        && !Files.exists(project.resolve(Path.of("src", "public", "static")))
+                        && !Files.exists(project.resolve(Path.of("src", "Main.java")).getParent().resolve("index.kte")),
+                "Generated Vaadin project retained JTE templates or static assets.");
         Map<String, Object> config = ProjectConfiguration.read(project.resolve("jnew.json"));
         require("Main".equals(config.get("mainClass")), "Generated web configuration has the wrong mainClass.");
         require("MyWebsite".equals(config.get("name")), "Generated web configuration has the wrong project name.");
         Object value = config.get("dependencies");
         require(value instanceof Map<?, ?>, "Generated web configuration does not declare dependencies.");
         Map<?, ?> dependencies = (Map<?, ?>) value;
-        require("3.2.5".equals(dependencies.get("gg.jte:jte"))
-                        && "3.2.5".equals(dependencies.get("gg.jte:jte-kotlin")) && dependencies.size() == 2,
-                "Generated web configuration did not declare JTE and its .kte support at version 3.2.5.");
+        require("24.10.15".equals(dependencies.get("com.vaadin:vaadin-core-internal"))
+                        && "24.10.15".equals(dependencies.get("com.vaadin:vaadin-dev-bundle"))
+                        && "24.10.19".equals(dependencies.get("com.vaadin:flow-push"))
+                        && "10.1.63".equals(dependencies.get("org.apache.tomcat.embed:tomcat-embed-core"))
+                        && "10.1.63".equals(dependencies.get("org.apache.tomcat.embed:tomcat-embed-websocket"))
+                        && "2.0.19".equals(dependencies.get("org.slf4j:slf4j-api")) && dependencies.size() == 6,
+                "Generated web configuration did not declare the verified Vaadin, push, frontend-bundle, Tomcat, and SLF4J versions.");
         require(!Files.exists(project.resolve("jnew.lock")),
                 "Template generation unexpectedly created a lockfile before dependency restoration.");
+        String mainSource = Files.readString(project.resolve(Path.of("src", "Main.java")));
+        String viewSource = Files.readString(project.resolve(Path.of("src", "CounterView.java")));
+        require(mainSource.contains("LookupServletContainerInitializer") && mainSource.contains("Tomcat")
+                        && mainSource.contains("127.0.0.1") && !mainSource.contains("HttpServer")
+                        && !mainSource.contains("gg.jte"),
+                "Generated Main.java did not configure direct loopback Tomcat or retained raw HTTP/JTE code.");
+        require(viewSource.contains("@Route(\"\")") && viewSource.contains("new Button")
+                        && viewSource.contains("event ->") && viewSource.contains("AtomicInteger"),
+                "Generated Vaadin view did not define a routed server-side counter button.");
+        String index = Files.readString(project.resolve(Path.of("frontend", "index.html")));
+        require(index.contains("id=\"outlet\"") && index.contains("indexhtml-Ccm0D51n.js")
+                        && index.contains("commonjsHelpers-CUmg6egw.js") && !index.contains("node_modules"),
+                "Generated frontend shell does not match the pinned, precompiled Vaadin bundle.");
         String readme = Files.readString(project.resolve("README.md"));
-        require(readme.contains("jnew restore") && readme.contains("127.0.0.1"),
-                "Generated web README omitted restore or loopback startup instructions.");
+        require(readme.contains("jnew restore") && readme.contains("127.0.0.1")
+                        && readme.contains("Node.js, npm, and Bun are not required"),
+                "Generated web README omitted restore, loopback, or Node-free frontend instructions.");
     }
 
     private static void checkGitProject(Path project) throws Exception {
@@ -229,21 +321,39 @@ public final class WebTemplateRegressionChecks {
         Map<String, Object> lock = ProjectConfiguration.read(project.resolve("jnew.lock"), 64 * 1024, "jnew.lock");
         require(lock.get("artifacts") instanceof Map<?, ?>, "Dependency restore did not publish an artifact lock.");
         Map<?, ?> artifacts = (Map<?, ?>) lock.get("artifacts");
-        require(artifacts.containsKey("gg.jte:jte-runtime:3.2.5")
-                        && artifacts.containsKey("gg.jte:jte-extension-api:3.2.5")
-                        && artifacts.containsKey("gg.jte:jte-kotlin:3.2.5")
-                        && artifacts.containsKey("org.jetbrains.kotlin:kotlin-compiler-embeddable:2.2.20"),
-                "JTE restore did not lock its verified runtime and .kte compiler dependency graph.");
+        require(artifacts.containsKey("com.vaadin:vaadin-core-internal:24.10.15")
+                        && artifacts.containsKey("com.vaadin:vaadin-dev-bundle:24.10.15")
+                        && artifacts.containsKey("com.vaadin:flow-push:24.10.19")
+                        && artifacts.containsKey("org.apache.tomcat.embed:tomcat-embed-core:10.1.63")
+                        && artifacts.containsKey("org.apache.tomcat.embed:tomcat-embed-websocket:10.1.63")
+                        && artifacts.containsKey("org.slf4j:slf4j-api:2.0.19")
+                        && !artifacts.containsKey("org.slf4j:slf4j-api:1.7.35"),
+                "Vaadin restore did not lock the component library, precompiled frontend, Tomcat, and pinned SLF4J graph.");
 
         require(CommandParser.execute(new String[]{"build"}, project) == 0,
                 "jnew build did not compile the generated web project after dependency restoration.");
-        for (Path resource : List.of(Path.of("templates", "index.kte"), Path.of("public", "static", "style.css"),
-                Path.of("public", "static", "app.js"))) {
-            require(Files.isRegularFile(project.resolve("build").resolve(resource)),
-                    "Build did not publish runtime classpath resource " + resource + ".");
-            require(Arrays.equals(Files.readAllBytes(project.resolve("src").resolve(resource)),
-                            Files.readAllBytes(project.resolve("build").resolve(resource))),
-                    "Build changed the contents of classpath resource " + resource + ".");
+        require(Files.isRegularFile(project.resolve(Path.of("build", "Main.class")))
+                        && Files.isRegularFile(project.resolve(Path.of("build", "CounterView.class"))),
+                "Build did not compile the Vaadin bootstrap and @Route view.");
+        require(Files.isRegularFile(project.resolve(Path.of("frontend", "index.html")))
+                        && !Files.exists(project.resolve(Path.of("build", "templates", "index.kte"))),
+                "Build removed the bundled Vaadin index shell or staged stale JTE resources.");
+        Dependency devBundle = new Dependency("com.vaadin", "vaadin-dev-bundle", "24.10.15");
+        Path devBundleJar = project.getParent().resolve("cache").resolve("artifacts")
+                .resolve(devBundle.cacheRelativePath("jar"));
+        try (java.util.jar.JarFile jar = new java.util.jar.JarFile(devBundleJar.toFile())) {
+            java.util.jar.JarEntry bundledIndex = jar.getJarEntry("vaadin-dev-bundle/webapp/index.html");
+            require(bundledIndex != null, "The locked Vaadin bundle did not provide its canonical index shell.");
+            try (java.io.InputStream input = jar.getInputStream(bundledIndex)) {
+                String bundledIndexText = new String(input.readAllBytes(), StandardCharsets.UTF_8);
+                String generatedIndexText = Files.readString(project.resolve(Path.of("frontend", "index.html")));
+                require(generatedIndexText.contains("id=\"outlet\"")
+                                && generatedIndexText.contains("indexhtml-Ccm0D51n.js")
+                                && generatedIndexText.contains("commonjsHelpers-CUmg6egw.js")
+                                && bundledIndexText.contains("indexhtml-Ccm0D51n.js")
+                                && bundledIndexText.contains("commonjsHelpers-CUmg6egw.js"),
+                        "Generated Vaadin index shell does not reference the matching checksum-verified bundle assets.");
+            }
         }
     }
 
@@ -251,14 +361,16 @@ public final class WebTemplateRegressionChecks {
         DependencyManager.StagedClassPath dependencies = DependencyManager.classPathForBuild(project);
         Process server = null;
         Path output = project.resolve("web-server.log");
+        Path emptyPath = Files.createDirectories(project.resolve("test-path-without-frontend-tools"));
         Throwable failure = null;
         try {
             dependencies.verify();
-            List<String> command = List.of(ProjectBuilder.javaTool("java"), "-Djnew.web.title=<script>alert(1)</script>", "-cp",
+            List<String> command = List.of(ProjectBuilder.javaTool("java"), "-cp",
                     DependencyManager.classPathString(project.resolve("build"), dependencies.paths()), "Main");
             ProcessBuilder builder = new ProcessBuilder(command).directory(project.toFile())
                     .redirectErrorStream(true).redirectOutput(output.toFile());
             builder.environment().put("PORT", "0");
+            builder.environment().put("PATH", emptyPath.toString());
             server = builder.start();
             dependencies.trackProcess(server);
             int port = awaitServerPort(server, output);
@@ -269,77 +381,78 @@ public final class WebTemplateRegressionChecks {
             require(page.statusCode() == 200, "The web home page returned HTTP " + page.statusCode()
                     + " with body " + page.body() + "; server log: " + Files.readString(output, StandardCharsets.UTF_8));
             require(page.headers().firstValue("Content-Type").orElse("").startsWith("text/html"),
-                    "The web home page did not use an HTML content type.");
-            require(page.body().contains("Make it count.") && page.body().contains("id=\"count\">0"),
-                    "JTE did not render the home page and initial server-side counter value.");
-            require(page.body().contains("&lt;script&gt;alert(1)&lt;/script&gt; | Counter")
-                            && !page.body().contains("<script>alert(1)</script>"),
-                    "JTE did not escape the dynamic title in HTML context.");
+                    "Vaadin did not serve its root document with an HTML content type.");
+            require(page.body().toLowerCase(java.util.Locale.ROOT).contains("vaadin")
+                            && !page.body().contains("flow-build-info.json"),
+                    "The root page did not bootstrap the bundled Vaadin frontend: " + page.body());
 
-            HttpResponse<String> css = get(client, base.resolve("static/style.css"));
-            require(css.statusCode() == 200 && css.headers().firstValue("Content-Type").orElse("").startsWith("text/css"),
-                    "The CSS asset did not return successfully with a CSS content type.");
-            require(css.body().contains("@media") && css.body().contains(".card"), "The CSS asset was not served from the classpath.");
+            Matcher script = Pattern.compile("(?i)<script[^>]+src=[\"']([^\"']+\\.js(?:\\?[^\"']*)?)[\"']")
+                    .matcher(page.body());
+            require(script.find(), "Vaadin's root page did not reference a JavaScript bundle: " + page.body());
+            URI bundleUri = base.resolve(script.group(1).replace("&amp;", "&"));
+            require(bundleUri.getHost().equals("127.0.0.1"), "Vaadin requested its frontend bundle from outside the local server.");
+            HttpResponse<String> bundle = get(client, bundleUri);
+            require(bundle.statusCode() == 200 && bundle.body().length() > 100
+                            && bundle.headers().firstValue("Content-Type").orElse("").toLowerCase(java.util.Locale.ROOT).contains("javascript"),
+                    "The precompiled Vaadin bundle was not served locally: URI " + bundleUri + ", HTTP "
+                            + bundle.statusCode() + ", content-type " + bundle.headers().firstValue("Content-Type").orElse("")
+                            + ", body length " + bundle.body().length() + ", body "
+                            + bundle.body().substring(0, Math.min(300, bundle.body().length())));
+            HttpResponse<String> pushAsset = get(client, base.resolve("VAADIN/static/push/vaadinPush.js"));
+            require(pushAsset.statusCode() == 200 && pushAsset.body().length() > 100
+                            && pushAsset.headers().firstValue("Content-Type").orElse("").toLowerCase(java.util.Locale.ROOT).contains("javascript"),
+                    "Tomcat did not serve Flow Push's verified META-INF/resources JavaScript locally (HTTP "
+                            + pushAsset.statusCode() + ").");
+            checkBrowserCounter(base, project.getParent());
+            require(!Files.exists(emptyPath.resolve("node.exe")) && !Files.exists(emptyPath.resolve("npm.cmd"))
+                            && !Files.exists(emptyPath.resolve("bun.exe")),
+                    "The isolated server path unexpectedly contains a frontend package manager.");
+            require(server.isAlive(), "The Vaadin server exited after serving its root and frontend bundle: "
+                    + Files.readString(output, StandardCharsets.UTF_8));
+            try (java.net.ServerSocket probe = new java.net.ServerSocket()) {
+                probe.setReuseAddress(false);
+                probe.bind(new java.net.InetSocketAddress("127.0.0.1", port));
+                throw new AssertionError("Vaadin printed port " + port + " but no process owns its loopback socket.");
+            } catch (java.net.BindException expected) {
+                require(true, "The Vaadin connector owns the reported loopback port.");
+            }
 
-            HttpResponse<String> javascript = get(client, base.resolve("static/app.js"));
-            require(javascript.statusCode() == 200
-                            && javascript.headers().firstValue("Content-Type").orElse("").startsWith("text/javascript"),
-                    "The JavaScript asset did not return successfully with a JavaScript content type.");
-            require(javascript.body().contains("fetch(") && javascript.body().contains("/api/counter/increment"),
-                    "The JavaScript asset did not use fetch to call the counter endpoint.");
-
-            require(increment(client, base) == 1, "The first server counter increment did not return 1.");
-            require(increment(client, base) == 2, "Sequential server counter increments lost state.");
-            int concurrentIncrements = 48;
-            List<CompletableFuture<HttpResponse<String>>> responses = new ArrayList<>();
-            CountDownLatch requestsReady = new CountDownLatch(concurrentIncrements);
-            CountDownLatch startRequests = new CountDownLatch(1);
-            ExecutorService requestWorkers = Executors.newFixedThreadPool(concurrentIncrements);
-            try {
-                for (int i = 0; i < concurrentIncrements; i++) {
-                    HttpRequest request = HttpRequest.newBuilder(base.resolve("api/counter/increment"))
-                            .timeout(Duration.ofSeconds(10)).GET().build();
-                    responses.add(CompletableFuture.supplyAsync(() -> {
-                        requestsReady.countDown();
-                        try {
-                            if (!startRequests.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Request barrier timed out.");
-                            return client.send(request, HttpResponse.BodyHandlers.ofString());
-                        } catch (Exception e) {
-                            throw new java.util.concurrent.CompletionException(e);
-                        }
-                    }, requestWorkers));
+            try (java.net.ServerSocket reservedPort = new java.net.ServerSocket()) {
+                reservedPort.setReuseAddress(false);
+                reservedPort.bind(new java.net.InetSocketAddress("127.0.0.1", 0));
+                int conflictPort = reservedPort.getLocalPort();
+                Path conflictOutput = project.resolve("vaadin-port-conflict.log");
+                Process conflict = new ProcessBuilder(ProjectBuilder.javaTool("java"), "-cp",
+                        DependencyManager.classPathString(project.resolve("build"), dependencies.paths()), "Main", Integer.toString(conflictPort))
+                        .directory(project.toFile()).redirectErrorStream(true).redirectOutput(conflictOutput.toFile()).start();
+                try {
+                    if (!conflict.waitFor(15, TimeUnit.SECONDS)) {
+                        throw new AssertionError("A Vaadin server with a port conflict did not exit within 15 seconds:\n"
+                                + Files.readString(conflictOutput, StandardCharsets.UTF_8));
+                    }
+                    String conflictText = Files.readString(conflictOutput, StandardCharsets.UTF_8);
+                    require(conflict.exitValue() != 0 && conflictText.contains("Could not bind Vaadin to 127.0.0.1:" + conflictPort),
+                            "A Tomcat port conflict did not produce the actionable loopback diagnostic: " + conflictText);
+                } finally {
+                    if (conflict.isAlive()) require(terminateTestProcess(conflict), "The port-conflict Vaadin process could not be stopped.");
+                    Files.deleteIfExists(conflictOutput);
                 }
-                require(requestsReady.await(5, TimeUnit.SECONDS), "Concurrent counter clients did not reach the start barrier.");
-                startRequests.countDown();
-                CompletableFuture.allOf(responses.toArray(CompletableFuture[]::new)).get(15, TimeUnit.SECONDS);
-            } finally {
-                startRequests.countDown();
-                requestWorkers.shutdownNow();
-                require(requestWorkers.awaitTermination(5, TimeUnit.SECONDS), "Concurrent HTTP request workers did not stop.");
             }
-            Set<Integer> values = new HashSet<>();
-            for (CompletableFuture<HttpResponse<String>> response : responses) {
-                HttpResponse<String> result = response.join();
-                require(result.statusCode() == 200, "A concurrent increment did not return HTTP 200.");
-                values.add(counterValue(result.body()));
-            }
-            Set<Integer> expected = new HashSet<>();
-            for (int value = 3; value <= concurrentIncrements + 2; value++) expected.add(value);
-            require(values.equals(expected), "Concurrent counter increments were lost or returned duplicate values.");
-            HttpResponse<String> updatedPage = get(client, base);
-            require(updatedPage.body().contains("id=\"count\">" + (concurrentIncrements + 2)),
-                    "The rendered page did not reflect the server-side counter after concurrent updates.");
 
-            HttpResponse<String> missing = get(client, base.resolve("not-a-route"));
-            require(missing.statusCode() == 404, "An unknown path did not return HTTP 404.");
-            HttpRequest postHome = HttpRequest.newBuilder(base).POST(HttpRequest.BodyPublishers.noBody()).build();
-            HttpResponse<String> invalidMethod = client.send(postHome, HttpResponse.BodyHandlers.ofString());
-            require(invalidMethod.statusCode() == 405 && "GET".equals(invalidMethod.headers().firstValue("Allow").orElse("")),
-                    "An invalid home-page method did not return HTTP 405 with Allow: GET.");
-            HttpRequest postIncrement = HttpRequest.newBuilder(base.resolve("api/counter/increment"))
-                    .POST(HttpRequest.BodyPublishers.noBody()).build();
-            require(client.send(postIncrement, HttpResponse.BodyHandlers.ofString()).statusCode() == 405,
-                    "An invalid counter method did not return HTTP 405.");
+            Path invalidPortOutput = project.resolve("vaadin-invalid-port.log");
+            Process invalidPort = new ProcessBuilder(ProjectBuilder.javaTool("java"), "-cp",
+                    DependencyManager.classPathString(project.resolve("build"), dependencies.paths()), "Main", "not-a-port")
+                    .directory(project.toFile()).redirectErrorStream(true).redirectOutput(invalidPortOutput.toFile()).start();
+            try {
+                require(invalidPort.waitFor(5, TimeUnit.SECONDS), "Invalid Vaadin port validation did not finish promptly.");
+                String invalidPortText = Files.readString(invalidPortOutput, StandardCharsets.UTF_8);
+                require(invalidPort.exitValue() == 2 && invalidPortText.contains("Port must be an integer from 0 to 65535")
+                                && !invalidPortText.contains("Exception in thread"),
+                        "Invalid Vaadin port output was not concise and actionable: " + invalidPortText);
+            } finally {
+                if (invalidPort.isAlive()) require(terminateTestProcess(invalidPort), "The invalid-port Vaadin process could not be stopped.");
+                Files.deleteIfExists(invalidPortOutput);
+            }
         } catch (Exception e) {
             failure = e;
             if (Files.exists(output)) {
@@ -360,88 +473,231 @@ public final class WebTemplateRegressionChecks {
         require(server != null && !server.isAlive(), "The generated web server process remained active after shutdown.");
     }
 
-    private static void checkExecutorSaturation(Path project) throws Exception {
-        DependencyManager.StagedClassPath dependencies = DependencyManager.classPathForBuild(project);
-        Process server = null;
-        ExecutorService requestWorkers = null;
-        Path output = project.resolve("web-server-saturation.log");
+    private static void checkBrowserCounter(URI application, Path workspace) throws Exception {
+        Path browser = findBrowserExecutable();
+        if (browser == null) {
+            System.out.println("SKIP: browser counter interaction (Chrome/Chromium/Edge is unavailable).");
+            return;
+        }
+
+        Path profile = Files.createDirectories(workspace.resolve("vaadin-browser-profile"));
+        Path log = workspace.resolve("vaadin-browser.log");
+        Path activePort = profile.resolve("DevToolsActivePort");
+        Process browserProcess = new ProcessBuilder(browser.toString(), "--headless=new", "--disable-gpu",
+                "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+                "--remote-allow-origins=*", "--remote-debugging-port=0", "--user-data-dir=" + profile,
+                "about:blank").redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        WebSocket socket = null;
         Throwable failure = null;
         try {
-            dependencies.verify();
-            List<String> command = List.of(ProjectBuilder.javaTool("java"), "-Djnew.web.test.requestDelayMillis=1000", "-cp",
-                    DependencyManager.classPathString(project.resolve("build"), dependencies.paths()), "Main");
-            ProcessBuilder builder = new ProcessBuilder(command).directory(project.toFile())
-                    .redirectErrorStream(true).redirectOutput(output.toFile());
-            builder.environment().put("PORT", "0");
-            server = builder.start();
-            dependencies.trackProcess(server);
-            int port = awaitServerPort(server, output);
-            URI endpoint = URI.create("http://127.0.0.1:" + port + "/api/counter/increment");
-            HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
-            int requestCount = 96;
-            CountDownLatch requestsReady = new CountDownLatch(requestCount);
-            CountDownLatch startRequests = new CountDownLatch(1);
-            requestWorkers = Executors.newFixedThreadPool(requestCount);
-            List<Future<HttpResponse<String>>> responses = new ArrayList<>();
-            for (int i = 0; i < requestCount; i++) {
-                HttpRequest request = HttpRequest.newBuilder(endpoint).timeout(Duration.ofSeconds(20)).GET().build();
-                responses.add(requestWorkers.submit(() -> {
-                    requestsReady.countDown();
-                    if (!startRequests.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Saturation barrier timed out.");
-                    return client.send(request, HttpResponse.BodyHandlers.ofString());
-                }));
-            }
-            require(requestsReady.await(10, TimeUnit.SECONDS), "Saturation clients did not reach the start barrier.");
-            startRequests.countDown();
-            int rejected = 0;
-            for (Future<HttpResponse<String>> response : responses) {
-                HttpResponse<String> result = response.get(25, TimeUnit.SECONDS);
-                require(result.statusCode() == 200 || result.statusCode() == 503,
-                        "An overloaded request returned unexpected HTTP " + result.statusCode() + ".");
-                if (result.statusCode() == 503) {
-                    rejected++;
-                    require("1".equals(result.headers().firstValue("Retry-After").orElse("")),
-                            "An overloaded response omitted Retry-After: 1.");
-                }
-            }
-            require(rejected > 0, "A synchronized request burst did not exercise bounded-executor rejection.");
-            HttpClient recoveredClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
-            require(increment(recoveredClient, URI.create("http://127.0.0.1:" + port + "/")) > 0,
-                    "The server did not recover after executor saturation.");
-        } catch (Exception e) {
-            failure = e;
-            if (Files.exists(output)) {
-                try { System.err.println("Saturated web server output: " + Files.readString(output, StandardCharsets.UTF_8)); }
-                catch (IOException logFailure) { e.addSuppressed(logFailure); }
-            }
-            throw e;
-        } catch (Error e) {
+            long startupDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            while (!Files.isRegularFile(activePort) && browserProcess.isAlive()
+                    && System.nanoTime() < startupDeadline) Thread.sleep(50);
+            require(Files.isRegularFile(activePort), "Headless browser did not publish its DevTools endpoint: "
+                    + (Files.exists(log) ? Files.readString(log, StandardCharsets.UTF_8) : "no browser output"));
+            List<String> endpoint = Files.readAllLines(activePort, StandardCharsets.UTF_8);
+            require(!endpoint.isEmpty() && endpoint.get(0).matches("[0-9]{1,5}"),
+                    "Headless browser published a malformed DevTools port file.");
+            int debugPort = Integer.parseInt(endpoint.get(0));
+            HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+            URI devTools = URI.create("http://127.0.0.1:" + debugPort);
+            HttpRequest newPage = HttpRequest.newBuilder(devTools.resolve("/json/new?about:blank"))
+                    .timeout(Duration.ofSeconds(5)).PUT(HttpRequest.BodyPublishers.noBody()).build();
+            HttpResponse<String> target = client.send(newPage, HttpResponse.BodyHandlers.ofString());
+            require(target.statusCode() == 200, "Could not create a headless browser page for Vaadin (HTTP "
+                    + target.statusCode() + "): " + target.body());
+            Matcher websocketUrl = Pattern.compile("\"webSocketDebuggerUrl\"\\s*:\\s*\"(ws://[^\"]+)\"")
+                    .matcher(target.body());
+            require(websocketUrl.find(), "The browser target did not provide a DevTools WebSocket URL: " + target.body());
+
+            DevToolsListener listener = new DevToolsListener();
+            socket = client.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(5))
+                    .buildAsync(URI.create(websocketUrl.group(1)), listener).get(7, TimeUnit.SECONDS);
+            devToolsCommand(socket, listener, "Page.enable", "{}");
+            devToolsCommand(socket, listener, "Runtime.enable", "{}");
+            devToolsCommand(socket, listener, "Page.navigate", "{\"url\":" + jsonString(application.toString()) + "}");
+
+            String readyExpression = "Boolean(Array.from(document.querySelectorAll('vaadin-button'))"
+                    + ".some(button => button.textContent.trim() === 'Increment') && "
+                    + "Array.from(document.querySelectorAll('span')).some(span => span.textContent.trim() === '0'))";
+            awaitBrowserBoolean(socket, listener, readyExpression, Duration.ofSeconds(20),
+                    "Vaadin did not render the initial counter and increment button in the browser.");
+            String clickExpression = "(() => { const button = Array.from(document.querySelectorAll('vaadin-button'))"
+                    + ".find(item => item.textContent.trim() === 'Increment'); if (!button) return false; "
+                    + "button.click(); return true; })()";
+            require("true".equals(devToolsValue(devToolsCommand(socket, listener, "Runtime.evaluate",
+                            evaluateParams(clickExpression)))),
+                    "The browser could not activate the Vaadin increment button.");
+            String incrementedExpression = "Array.from(document.querySelectorAll('span'))"
+                    + ".some(span => span.textContent.trim() === '1')";
+            awaitBrowserBoolean(socket, listener, incrementedExpression, Duration.ofSeconds(15),
+                    "The Vaadin button event did not update the displayed server-side counter to 1.");
+            System.out.println("Browser counter interaction passed using " + browser.getFileName() + ".");
+        } catch (Exception | Error e) {
             failure = e;
             throw e;
         } finally {
-            IOException cleanupFailure = cleanupServer(server, dependencies, output);
-            if (requestWorkers != null) {
-                requestWorkers.shutdownNow();
-                try {
-                    if (!requestWorkers.awaitTermination(5, TimeUnit.SECONDS)) {
-                        IOException workerFailure = new IOException("HTTP saturation test workers did not stop.");
-                        if (cleanupFailure == null) cleanupFailure = workerFailure;
-                        else cleanupFailure.addSuppressed(workerFailure);
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    IOException workerFailure = new IOException("Interrupted while stopping HTTP saturation test workers.", e);
-                    if (cleanupFailure == null) cleanupFailure = workerFailure;
-                    else cleanupFailure.addSuppressed(workerFailure);
+            if (socket != null) {
+                try { socket.sendClose(WebSocket.NORMAL_CLOSURE, "test complete").get(2, TimeUnit.SECONDS); }
+                catch (Exception closeFailure) {
+                    if (failure != null) failure.addSuppressed(closeFailure);
                 }
+            }
+            IOException cleanupFailure = terminateBrowser(browserProcess);
+            try {
+                Files.deleteIfExists(log);
+            } catch (IOException e) {
+                if (cleanupFailure == null) cleanupFailure = e;
+                else cleanupFailure.addSuppressed(e);
             }
             if (cleanupFailure != null) {
                 if (failure != null) failure.addSuppressed(cleanupFailure);
                 else throw cleanupFailure;
             }
         }
-        require(server != null && !server.isAlive(), "The saturated web server process remained active after shutdown.");
     }
+
+    private static Path findBrowserExecutable() {
+        String configured = System.getenv("JNEW_BROWSER");
+        if (configured != null && !configured.isBlank()) {
+            Path candidate = Path.of(configured).toAbsolutePath().normalize();
+            return Files.isRegularFile(candidate) ? candidate : null;
+        }
+        boolean windows = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win");
+        List<String> names = windows ? List.of("chrome.exe", "msedge.exe")
+                : List.of("google-chrome", "chromium", "chromium-browser", "microsoft-edge");
+        if (windows) {
+            for (String root : new String[]{System.getenv("ProgramFiles"), System.getenv("ProgramFiles(x86)")}) {
+                if (root == null || root.isBlank()) continue;
+                for (String relative : List.of("Google\\Chrome\\Application\\chrome.exe",
+                        "Microsoft\\Edge\\Application\\msedge.exe")) {
+                    Path candidate = Path.of(root).resolve(relative);
+                    if (Files.isRegularFile(candidate)) return candidate;
+                }
+            }
+        }
+        String path = System.getenv("PATH");
+        if (path == null) return null;
+        for (String directory : path.split(Pattern.quote(java.io.File.pathSeparator))) {
+            if (directory.isBlank()) continue;
+            for (String name : names) {
+                Path candidate = Path.of(directory).resolve(name);
+                if (Files.isRegularFile(candidate) && (windows || Files.isExecutable(candidate))) return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static void awaitBrowserBoolean(WebSocket socket, DevToolsListener listener, String expression,
+                                            Duration timeout, String message) throws Exception {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            if ("true".equals(devToolsValue(devToolsCommand(socket, listener, "Runtime.evaluate",
+                    evaluateParams(expression))))) return;
+            Thread.sleep(100);
+        }
+        throw new AssertionError(message);
+    }
+
+    private static String evaluateParams(String expression) {
+        return "{\"expression\":" + jsonString(expression) + ",\"returnByValue\":true}";
+    }
+
+    private static String jsonString(String value) {
+        return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\n", "\\n").replace("\r", "\\r") + "\"";
+    }
+
+    private static String devToolsValue(String response) throws IOException {
+        if (response.contains("\"exceptionDetails\"")) throw new IOException("Browser JavaScript evaluation failed: " + response);
+        Matcher value = Pattern.compile("\\\"value\\\":(\\\"(?:\\\\.|[^\\\"])*\\\"|-?[0-9]+(?:\\.[0-9]+)?|true|false|null)")
+                .matcher(response);
+        if (!value.find()) throw new IOException("Browser command returned no value: " + response);
+        String result = value.group(1);
+        return result.startsWith("\"") && result.endsWith("\"")
+                ? result.substring(1, result.length() - 1) : result;
+    }
+
+    private static String devToolsCommand(WebSocket socket, DevToolsListener listener,
+                                          String method, String params) throws Exception {
+        long id = listener.nextId();
+        CompletableFuture<String> response = listener.expect(id);
+        String command = "{\"id\":" + id + ",\"method\":" + jsonString(method) + ",\"params\":" + params + "}";
+        socket.sendText(command, true).get(5, TimeUnit.SECONDS);
+        String result = response.get(10, TimeUnit.SECONDS);
+        if (result.contains("\"error\"")) throw new IOException("Browser command " + method + " failed: " + result);
+        return result;
+    }
+
+    private static IOException terminateBrowser(Process process) {
+        List<ProcessHandle> descendants = process.toHandle().descendants().toList();
+        for (ProcessHandle child : descendants) child.destroy();
+        process.destroy();
+        try {
+            long gracefulDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (System.nanoTime() < gracefulDeadline
+                    && (process.isAlive() || descendants.stream().anyMatch(ProcessHandle::isAlive))) Thread.sleep(50);
+            if (process.isAlive()) process.destroyForcibly();
+            for (ProcessHandle child : descendants) {
+                if (child.isAlive()) child.destroyForcibly();
+            }
+            if (!process.waitFor(5, TimeUnit.SECONDS)) return new IOException("Headless browser process did not terminate.");
+            long forcedDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (System.nanoTime() < forcedDeadline && descendants.stream().anyMatch(ProcessHandle::isAlive)) {
+                Thread.sleep(50);
+            }
+            if (descendants.stream().anyMatch(ProcessHandle::isAlive)) {
+                return new IOException("A headless browser child process did not terminate.");
+            }
+            return null;
+        } catch (InterruptedException e) {
+            for (ProcessHandle child : descendants) child.destroyForcibly();
+            process.destroyForcibly();
+            Thread.currentThread().interrupt();
+            return new IOException("Interrupted while stopping the headless browser.", e);
+        }
+    }
+
+    private static final class DevToolsListener implements WebSocket.Listener {
+        private final AtomicLong ids = new AtomicLong();
+        private final Map<Long, CompletableFuture<String>> pending = new ConcurrentHashMap<>();
+        private final StringBuilder fragments = new StringBuilder();
+
+        long nextId() { return ids.incrementAndGet(); }
+
+        CompletableFuture<String> expect(long id) {
+            CompletableFuture<String> future = new CompletableFuture<>();
+            pending.put(id, future);
+            return future;
+        }
+
+        @Override public void onOpen(WebSocket webSocket) { webSocket.request(1); }
+
+        @Override public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+            String message = null;
+            synchronized (fragments) {
+                fragments.append(data);
+                if (last) {
+                    message = fragments.toString();
+                    fragments.setLength(0);
+                }
+            }
+            if (message != null) {
+                Matcher id = Pattern.compile("\\\"id\\\":([0-9]+)").matcher(message);
+                if (id.find()) {
+                    CompletableFuture<String> future = pending.remove(Long.parseLong(id.group(1)));
+                    if (future != null) future.complete(message);
+                }
+            }
+            webSocket.request(1);
+            return null;
+        }
+
+        @Override public void onError(WebSocket webSocket, Throwable error) {
+            pending.values().forEach(future -> future.completeExceptionally(error));
+        }
+    }
+
 
     private static IOException cleanupServer(Process server, DependencyManager.StagedClassPath dependencies, Path output) {
         IOException failure = null;
@@ -575,7 +831,7 @@ public final class WebTemplateRegressionChecks {
     }
 
     private static int awaitServerPort(Process server, Path output) throws Exception {
-        Pattern ready = Pattern.compile("Web server listening at http://127\\.0\\.0\\.1:([0-9]+)/");
+        Pattern ready = Pattern.compile("Vaadin server listening at http://127\\.0\\.0\\.1:([0-9]+)/");
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
         while (server.isAlive() && System.nanoTime() < deadline) {
             Matcher matcher = ready.matcher(Files.readString(output, StandardCharsets.UTF_8));
@@ -693,4 +949,5 @@ public final class WebTemplateRegressionChecks {
     }
 
     private record Captured(int exitCode, String output) { }
+    private record BuildCapture(int exitCode, String output) { }
 }

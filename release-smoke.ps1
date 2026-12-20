@@ -1,6 +1,13 @@
 $ErrorActionPreference = 'Stop'
 $jarPath = (Resolve-Path '.\jnew.jar').Path
 $javaPath = (Get-Command java).Source
+$versionSourcePath = Join-Path $PSScriptRoot 'src\CommandParser.java'
+if (-not (Test-Path -LiteralPath $versionSourcePath -PathType Leaf)) { throw "Application version source is missing: $versionSourcePath" }
+$versionSourceAttributes = [IO.File]::GetAttributes($versionSourcePath)
+if (($versionSourceAttributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Refusing reparse-point version source: $versionSourcePath" }
+$versionMatch = [regex]::Match([IO.File]::ReadAllText($versionSourcePath), '(?m)^\s*private\s+static\s+final\s+String\s+VERSION\s*=\s*"(?<version>[^"\r\n]+)"\s*;')
+if (-not $versionMatch.Success) { throw "Could not read the declared application version from $versionSourcePath" }
+$expectedVersion = 'jnew ' + $versionMatch.Groups['version'].Value
 $tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)
 $root = Join-Path $tempParent ('jnew-release-' + [guid]::NewGuid().ToString('N'))
 $ownerToken = [guid]::NewGuid().ToString('N')
@@ -125,9 +132,9 @@ function Assert-Case([string]$name, [bool]$condition, [string]$details = '') {
 }
 
 try {
-    $r = Invoke-Jnew $root @('--version'); Assert-Case 'version' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.1.1'))
+    $r = Invoke-Jnew $root @('--version'); Assert-Case 'version' ($r.Code -eq 0 -and $r.Text.Contains($script:expectedVersion)) $r.Text
     $modernJarResult = Invoke-CapturedArgumentList $javaPath @('-jar', $jarPath, '--version')
-    Assert-Case 'Actual JAR runs on the selected Java 17+ runtime' ($modernJarResult.Code -eq 0 -and $modernJarResult.Text.Contains('jnew 1.1.1')) $modernJarResult.Text
+    Assert-Case 'Actual JAR runs on the selected Java 17+ runtime' ($modernJarResult.Code -eq 0 -and $modernJarResult.Text.Contains($script:expectedVersion)) $modernJarResult.Text
     $adoptiumRoot = Join-Path $env:ProgramFiles 'Eclipse Adoptium'
     $java8Executable = $null
     if (Test-Path -LiteralPath $adoptiumRoot) {
@@ -153,7 +160,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not package the bootstrap exception fixture.' }
     $fixtureResult = Invoke-CapturedArgumentList $javaPath @('-jar', $bootstrapFixtureJar)
     Assert-Case 'Bootstrap preserves Main application exceptions' ($fixtureResult.Code -ne 0 -and $fixtureResult.Text.Contains('IllegalStateException: bootstrap exception fixture') -and -not $fixtureResult.Text.Contains('jnew could not start its application')) $fixtureResult.Text
-    $r = Invoke-Jnew $root @('-v'); Assert-Case 'version alias' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.1.1'))
+    $r = Invoke-Jnew $root @('-v'); Assert-Case 'version alias' ($r.Code -eq 0 -and $r.Text.Contains($script:expectedVersion)) $r.Text
     $r = Invoke-Jnew $root @('--help'); Assert-Case 'help' ($r.Code -eq 0 -and $r.Text.Contains('Usage:'))
     $r = Invoke-Jnew $root @(); Assert-Case 'help with no arguments' ($r.Code -eq 0 -and $r.Text.Contains('Usage:'))
     $r = Invoke-Jnew $root @('install','--help'); Assert-Case 'install command help' ($r.Code -eq 0 -and $r.Text.Contains('Usage: jnew install'))
@@ -171,7 +178,7 @@ try {
         $env:PATH = $savedPath
         if ($null -eq $savedLauncherJavaHome) { Remove-Item Env:JAVA_HOME -ErrorAction SilentlyContinue } else { $env:JAVA_HOME = $savedLauncherJavaHome }
     }
-    Assert-Case 'Windows launcher through PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.1'))
+    Assert-Case 'Windows launcher through PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains($script:expectedVersion)) ($launcher -join "`n")
 
     $java25Home = $null
     $java8Home = $null
@@ -186,17 +193,17 @@ try {
             $env:JAVA_HOME = $java25Home
             $env:PATH = "$(Join-Path $java8Home 'bin');$savedPath"
             $launcher = & cmd.exe /d /c ('call "' + $launcherPath + '" --version') 2>&1; $launcherCode = $LASTEXITCODE
-            Assert-Case 'JAVA_HOME Java 25 takes precedence over PATH Java 8' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.1')) ($launcher -join "`n")
+            Assert-Case 'JAVA_HOME Java 25 takes precedence over PATH Java 8' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains($script:expectedVersion)) ($launcher -join "`n")
 
             $env:JAVA_HOME = Join-Path $root 'missing JAVA_HOME'
             $env:PATH = "$(Join-Path $java25Home 'bin');$savedPath"
             $launcher = & cmd.exe /d /c ('call "' + $launcherPath + '" --version') 2>&1; $launcherCode = $LASTEXITCODE
-            Assert-Case 'Invalid JAVA_HOME falls back to Java on PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.1')) ($launcher -join "`n")
+            Assert-Case 'Invalid JAVA_HOME falls back to Java on PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains($script:expectedVersion)) ($launcher -join "`n")
 
             Remove-Item Env:JAVA_HOME -ErrorAction SilentlyContinue
             $env:PATH = "$(Join-Path $java25Home 'bin');$savedPath"
             $launcher = & cmd.exe /d /c ('call "' + $launcherPath + '" --version') 2>&1; $launcherCode = $LASTEXITCODE
-            Assert-Case 'Missing JAVA_HOME falls back to Java on PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.1')) ($launcher -join "`n")
+            Assert-Case 'Missing JAVA_HOME falls back to Java on PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains($script:expectedVersion)) ($launcher -join "`n")
 
             $env:PATH = "$(Join-Path $java8Home 'bin');$savedPath"
             $launcherResult = Invoke-CapturedProcess 'cmd.exe' ('/d /c call "' + $launcherPath + '" --version')
@@ -395,7 +402,13 @@ try {
     $exitApp = "$root\ExitApp"; New-Item -ItemType Directory -Path "$exitApp\src" -Force | Out-Null; Set-Content "$exitApp\src\Main.java" 'public class Main { public static void main(String[] args) { System.exit(7); } }'
     $r = Invoke-Jnew $exitApp @('run'); Assert-Case 'application exit code' ($r.Code -eq 7) "actual=$($r.Code)"
     $r = Invoke-Jnew $console @('info'); Assert-Case 'info' ($r.Code -eq 0 -and $r.Text.Contains('Project: TestConsole') -and $r.Text.Contains('Java sources: 1'))
-    $r = Invoke-Jnew $console @('clean'); Assert-Case 'clean' ($r.Code -eq 0 -and -not (Test-Path "$console\build"))
+    $compiledConsoleClasses = @(Get-ChildItem -LiteralPath "$console\build" -Filter '*.class' -File -Recurse)
+    Assert-Case 'compiled class exists before clean' ($compiledConsoleClasses.Count -gt 0)
+    $r = Invoke-Jnew $console @('clean')
+    $remainingConsoleClasses = if (Test-Path -LiteralPath "$console\build" -PathType Container) {
+        @(Get-ChildItem -LiteralPath "$console\build" -Filter '*.class' -File -Recurse)
+    } else { @() }
+    Assert-Case 'clean removes compiled classes' ($r.Code -eq 0 -and $remainingConsoleClasses.Count -eq 0) $r.Text
     $cleanData = "$root\CleanData"; New-Item -ItemType Directory -Path "$cleanData\build\nested" -Force | Out-Null
     Set-Content "$cleanData\build\nested\Generated.class" 'class-bytes'; Set-Content "$cleanData\build\keep.txt" 'keep-me'
     $r = Invoke-Jnew $cleanData @('clean'); Assert-Case 'clean preserves non-class content' ($r.Code -eq 0 -and (Test-Path "$cleanData\build\keep.txt") -and -not (Test-Path "$cleanData\build\nested\Generated.class"))

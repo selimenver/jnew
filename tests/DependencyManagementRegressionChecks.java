@@ -56,6 +56,10 @@ public final class DependencyManagementRegressionChecks {
             checkRealJteFromCentral();
             return;
         }
+        if (args.length == 1 && args[0].equals("real-central-vaadin")) {
+            checkRealVaadinFromCentral();
+            return;
+        }
         if (args.length == 1 && args[0].equals("cross-process-only")) {
             Path workspace = Files.createTempDirectory(Path.of("build").toAbsolutePath(), "cross-process-restore-regressions-");
             try (TestRepository repository = new TestRepository()) {
@@ -92,6 +96,8 @@ public final class DependencyManagementRegressionChecks {
             checkWildcardExclusions(workspace, repository);
             checkInvalidCoordinates(workspace);
             checkMissingArtifact(workspace);
+            checkDependencyManagementBoms(workspace, repository);
+            checkDirectVersionConflicts(workspace, repository);
             checkUnsupportedInheritedDependencies(workspace, repository);
             checkDuplicatePomMetadata(workspace, repository);
             checkUnsupportedPomSemantics(workspace, repository);
@@ -137,6 +143,269 @@ public final class DependencyManagementRegressionChecks {
             deleteTree(workspace);
         }
         System.out.println("Live Maven Central JTE dependency check passed.");
+    }
+
+    private static void checkRealVaadinFromCentral() throws Exception {
+        Path workspace = Files.createTempDirectory(Path.of("build").toAbsolutePath(), "vaadin-central-regression-");
+        try {
+            DependencyManager.configureForTests(workspace.resolve("cache"), URI.create("https://repo.maven.apache.org/maven2/"));
+            Path project = project(workspace, "vaadin-project");
+            writeProjectConfig(project, Map.of(
+                    "com.vaadin:vaadin-core-internal", "24.10.15",
+                    "com.vaadin:vaadin-dev-bundle", "24.10.15",
+                    "com.vaadin:flow-push", "24.10.19",
+                    "org.apache.tomcat.embed:tomcat-embed-core", "10.1.63",
+                    "org.apache.tomcat.embed:tomcat-embed-websocket", "10.1.63",
+                    "org.slf4j:slf4j-api", "2.0.19"));
+            require(DependencyManager.restore(project) == 0, "Could not restore the pinned Vaadin/Tomcat/frontend-bundle graph from Maven Central.");
+            Map<?, ?> artifacts = (Map<?, ?>) ProjectConfiguration.read(project.resolve("jnew.lock"), 4 * 1024 * 1024, "jnew.lock").get("artifacts");
+            require(artifacts.containsKey("com.vaadin:vaadin-core-internal:24.10.15")
+                            && artifacts.containsKey("com.vaadin:vaadin-dev-bundle:24.10.15")
+                            && artifacts.containsKey("com.vaadin:flow-push:24.10.19")
+                            && artifacts.containsKey("org.apache.tomcat.embed:tomcat-embed-core:10.1.63")
+                            && artifacts.containsKey("org.apache.tomcat.embed:tomcat-embed-websocket:10.1.63")
+                            && artifacts.containsKey("org.slf4j:slf4j-api:2.0.19")
+                            && !artifacts.containsKey("org.slf4j:slf4j-api:1.7.35"),
+                    "The Vaadin/Tomcat lockfile omitted a pinned root artifact or retained the conflicting SLF4J version.");
+            inspectVaadinFrontendArtifacts(workspace.resolve("cache"), artifacts);
+            checkVaadinNodeFreeStartup(workspace, project);
+            System.out.println("Live Maven Central Vaadin/Tomcat dependency check passed (" + artifacts.size() + " artifacts).");
+        } finally {
+            DependencyManager.configureForTests(null, null);
+            deleteTree(workspace);
+        }
+    }
+
+    private static void inspectVaadinFrontendArtifacts(Path cache, Map<?, ?> artifacts) throws Exception {
+        List<String> resources = new java.util.ArrayList<>();
+        List<String> devBundleEntries = new java.util.ArrayList<>();
+        for (Object value : artifacts.keySet()) {
+            if (!(value instanceof String coordinate)) continue;
+            Dependency dependency = Dependency.parse(coordinate);
+            Path jarPath = cache.resolve("artifacts").resolve(dependency.cacheRelativePath("jar"));
+            try (java.util.jar.JarFile jar = new java.util.jar.JarFile(jarPath.toFile())) {
+                jar.stream().map(java.util.jar.JarEntry::getName)
+                        .filter(name -> name.equalsIgnoreCase("index.html")
+                                || name.endsWith("/index.html")
+                                || name.contains("flow-build-info.json")
+                                || name.toLowerCase(java.util.Locale.ROOT).contains("vaadin-bundle")
+                                || name.contains("META-INF/VAADIN/build/"))
+                        .limit(12).forEach(name -> resources.add(coordinate + "!/" + name));
+                if (coordinate.equals("com.vaadin:vaadin-dev-bundle:24.10.15")) {
+                    jar.stream().map(java.util.jar.JarEntry::getName)
+                            .filter(name -> name.startsWith("vaadin-dev-bundle/webapp/"))
+                            .limit(100).forEach(name -> devBundleEntries.add(name));
+                }
+            }
+        }
+        System.out.println("Precompiled Vaadin resource entries: " + resources);
+        System.out.println("Vaadin development bundle webapp entries: " + devBundleEntries);
+    }
+
+    private static void checkVaadinNodeFreeStartup(Path workspace, Path project) throws Exception {
+        Path frontend = Files.createDirectories(project.resolve("frontend"));
+        Files.writeString(frontend.resolve("index.html"), """
+                <!DOCTYPE html>
+                <!--
+                This file is auto-generated by Vaadin.
+                -->
+
+                <html>
+                <head>
+                  <meta charset="UTF-8" />
+                  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+                  <link rel="icon" href="data:,">
+                  <style>html, body, #outlet { height: 100%; width: 100%; margin: 0; }</style>
+                  <script type="module" crossorigin src="./VAADIN/build/indexhtml-Ccm0D51n.js"></script>
+                  <link rel="modulepreload" crossorigin href="./VAADIN/build/commonjsHelpers-CUmg6egw.js">
+                </head>
+                <body><div id="outlet"></div></body>
+                </html>
+                """, StandardCharsets.UTF_8);
+        Path sources = project.resolve("src");
+        Files.createDirectories(sources);
+        Files.writeString(sources.resolve("Main.java"), """
+                import com.vaadin.flow.di.LookupInitializer;
+                import com.vaadin.flow.server.startup.LookupServletContainerInitializer;
+                import com.vaadin.flow.server.startup.RouteRegistryInitializer;
+                import com.vaadin.flow.server.startup.ServletContextListeners;
+                import com.vaadin.flow.server.VaadinServlet;
+                import java.nio.file.Files;
+                import org.apache.catalina.Context;
+                import org.apache.catalina.connector.Connector;
+                import org.apache.catalina.startup.Tomcat;
+                import org.apache.catalina.WebResourceRoot;
+                import org.apache.catalina.webresources.StandardRoot;
+                import org.apache.tomcat.websocket.server.WsSci;
+
+                public final class Main {
+                    public static void main(String[] args) throws Exception {
+                        System.setProperty("vaadin.project.basedir", System.getProperty("user.dir"));
+                        var base = Files.createTempDirectory("jnew-vaadin-probe-");
+                        Tomcat tomcat = new Tomcat();
+                        tomcat.setBaseDir(base.toString());
+                        tomcat.setPort(0);
+                        Connector connector = tomcat.getConnector();
+                        connector.setProperty("address", "127.0.0.1");
+                        Context context = tomcat.addContext("", base.toString());
+                        context.setParentClassLoader(Main.class.getClassLoader());
+                        context.setIgnoreAnnotations(true);
+                        context.addMimeMapping("js", "text/javascript");
+                        tomcat.addServlet(context, "vaadin", new VaadinServlet());
+                        context.addServletMappingDecoded("/*", "vaadin");
+                        WebResourceRoot resources = new StandardRoot(context);
+                        context.setResources(resources);
+                        for (String entry : System.getProperty("java.class.path").split(
+                                java.util.regex.Pattern.quote(java.io.File.pathSeparator))) {
+                            java.nio.file.Path jar = java.nio.file.Path.of(entry).toAbsolutePath().normalize();
+                            if (jar.toString().toLowerCase(java.util.Locale.ROOT).endsWith(".jar") && Files.isRegularFile(jar)) {
+                                try (java.util.jar.JarFile archive = new java.util.jar.JarFile(jar.toFile())) {
+                                    if (archive.stream().anyMatch(resource -> resource.getName().startsWith("META-INF/resources/"))) {
+                                        resources.createWebResourceSet(WebResourceRoot.ResourceSetType.RESOURCE_JAR,
+                                                "/", jar.toUri().toURL(), "/META-INF/resources");
+                                    }
+                                }
+                            }
+                        }
+                        context.addServletContainerInitializer(new LookupServletContainerInitializer(),
+                                java.util.Set.of(LookupInitializer.class));
+                        context.addServletContainerInitializer(new RouteRegistryInitializer(), java.util.Set.of(CounterView.class));
+                        context.addServletContainerInitializer(new WsSci(), null);
+                        context.addApplicationListener(ServletContextListeners.class.getName());
+                        tomcat.start();
+                        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                            try { tomcat.stop(); tomcat.destroy(); } catch (Exception ignored) { }
+                        }));
+                        System.out.println("VAADIN_PROBE_PORT=" + connector.getLocalPort());
+                        tomcat.getServer().await();
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+        Files.writeString(sources.resolve("CounterView.java"), """
+                import com.vaadin.flow.component.button.Button;
+                import com.vaadin.flow.component.html.H1;
+                import com.vaadin.flow.component.html.Span;
+                import com.vaadin.flow.component.orderedlayout.VerticalLayout;
+                import com.vaadin.flow.router.Route;
+                import java.util.concurrent.atomic.AtomicInteger;
+
+                @Route("")
+                public final class CounterView extends VerticalLayout {
+                    private static final AtomicInteger COUNTER = new AtomicInteger();
+                    private final Span count = new Span("0");
+                    public CounterView() {
+                        add(new H1("Welcome from the bundled Vaadin frontend"), count,
+                                new Button("Increment", event -> count.setText(Integer.toString(COUNTER.incrementAndGet()))));
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+        require(ProjectBuilder.build(project) == 0, "The minimal Vaadin probe did not compile against the locked classpath.");
+
+        Path emptyPath = Files.createDirectory(workspace.resolve("no-node-npm-bun"));
+        Path log = workspace.resolve("vaadin-no-node-server.log");
+        DependencyManager.StagedClassPath classPath = DependencyManager.classPathForBuild(project);
+        Process server = null;
+        IOException cleanupFailure = null;
+        try {
+            classPath.verify();
+            String classPathArgument = DependencyManager.classPathString(project.resolve("build"), classPath.paths());
+            ProcessBuilder processBuilder = new ProcessBuilder(ProjectBuilder.javaTool("java"), "-cp", classPathArgument, "Main", "0")
+                    .directory(project.toFile()).redirectErrorStream(true).redirectOutput(log.toFile());
+            processBuilder.environment().put("PATH", emptyPath.toString());
+            processBuilder.environment().put("PORT", "0");
+            server = processBuilder.start();
+            classPath.trackProcess(server);
+
+            int port = -1;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (System.nanoTime() < deadline && server.isAlive()) {
+                if (Files.exists(log)) {
+                    String output = Files.readString(log, StandardCharsets.UTF_8);
+                    java.util.regex.Matcher match = java.util.regex.Pattern.compile("VAADIN_PROBE_PORT=(\\d+)").matcher(output);
+                    if (match.find()) {
+                        port = Integer.parseInt(match.group(1));
+                        break;
+                    }
+                    if (output.contains("flow-build-info.json") || output.contains("frontend bundle")) {
+                        throw new AssertionError("Vaadin requested frontend preparation despite the locked bundle:\n" + output);
+                    }
+                }
+                Thread.sleep(100);
+            }
+            if (port < 0) {
+                String output = Files.exists(log) ? Files.readString(log, StandardCharsets.UTF_8) : "<no server output>";
+                throw new AssertionError("Vaadin did not start within 30 seconds with Node/npm/Bun unavailable:\n"
+                        + output + "\nChild JVM thread dump:\n" + vaadinProbeThreadDump(server));
+            }
+            require(!Files.exists(emptyPath.resolve("node.exe")) && !Files.exists(emptyPath.resolve("npm.cmd"))
+                            && !Files.exists(emptyPath.resolve("bun.exe")),
+                    "The isolated server PATH unexpectedly contains a frontend package manager.");
+            java.net.HttpURLConnection connection = (java.net.HttpURLConnection)
+                    new java.net.URL("http://127.0.0.1:" + port + "/").openConnection();
+            connection.setConnectTimeout(5_000);
+            connection.setReadTimeout(10_000);
+            try {
+                int status = connection.getResponseCode();
+                java.io.InputStream response = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+                String body = response == null ? "" : new String(response.readAllBytes(), StandardCharsets.UTF_8);
+                require(status == 200 && body.toLowerCase(java.util.Locale.ROOT).contains("vaadin"),
+                        "The no-Node Vaadin root route did not serve its frontend bootstrap (HTTP " + status + "): " + body);
+                require(!body.contains("flow-build-info.json") && !body.contains("Could not find frontend"),
+                        "The Vaadin root response reports missing frontend preparation.");
+            } finally {
+                connection.disconnect();
+            }
+            java.net.HttpURLConnection pushAsset = (java.net.HttpURLConnection)
+                    new java.net.URL("http://127.0.0.1:" + port + "/VAADIN/static/push/vaadinPush.js").openConnection();
+            pushAsset.setConnectTimeout(5_000);
+            pushAsset.setReadTimeout(10_000);
+            try {
+                require(pushAsset.getResponseCode() == 200
+                                && pushAsset.getContentType() != null
+                                && pushAsset.getContentType().toLowerCase(java.util.Locale.ROOT).contains("javascript"),
+                        "Flow Push's verified META-INF/resources asset was not mounted by embedded Tomcat.");
+            } finally {
+                pushAsset.disconnect();
+            }
+        } finally {
+            if (server != null && server.isAlive()) {
+                server.destroy();
+                if (!server.waitFor(5, TimeUnit.SECONDS)) {
+                    server.destroyForcibly();
+                    require(server.waitFor(5, TimeUnit.SECONDS), "Vaadin probe server did not stop after forced termination.");
+                }
+            }
+            if (server != null) require(!server.isAlive(), "Vaadin probe JVM remained alive after cleanup.");
+            try {
+                classPath.close();
+            } catch (IOException e) {
+                cleanupFailure = e;
+            }
+            if (cleanupFailure != null) {
+                require(cleanupFailure.getMessage() != null && cleanupFailure.getMessage().contains("SecureDirectoryStream"),
+                        "Vaadin probe staging cleanup failed for an unexpected reason: " + cleanupFailure.getMessage());
+                System.out.println("Staged Vaadin probe JARs retained by the provider's fail-closed cleanup policy.");
+            }
+        }
+    }
+
+    private static String vaadinProbeThreadDump(Process process) {
+        String executable = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win")
+                ? "jcmd.exe" : "jcmd";
+        Path jcmd = Path.of(System.getProperty("java.home"), "bin", executable);
+        if (!Files.isExecutable(jcmd)) return "jcmd is unavailable.";
+        try {
+            Process dump = new ProcessBuilder(jcmd.toString(), Long.toString(process.pid()), "Thread.print")
+                    .redirectErrorStream(true).start();
+            if (!dump.waitFor(5, TimeUnit.SECONDS)) {
+                dump.destroyForcibly();
+                return "jcmd Thread.print timed out.";
+            }
+            return new String(dump.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException | InterruptedException e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            return "Could not capture child thread dump: " + e.getMessage();
+        }
     }
 
     private static void checkDependencyAddRestoreAndReuse(Path workspace, TestRepository repository, Path cache) throws Exception {
@@ -892,26 +1161,134 @@ public final class DependencyManagementRegressionChecks {
         require(!Files.exists(project.resolve("jnew.json")), "A missing artifact left a dependency declaration behind.");
     }
 
+    private static void checkDependencyManagementBoms(Path workspace, TestRepository repository) throws Exception {
+        Dependency bom = new Dependency("org.example", "fixture-bom", "1.0");
+        Dependency managed = new Dependency("org.other", "managed-api", "2.1");
+        String managedEntry = "<dependency><groupId>org.other</groupId><artifactId>managed-api</artifactId>"
+                + "<version>2.1</version></dependency>";
+        String bomManagement = "<dependencyManagement><dependencies>" + managedEntry + "</dependencies></dependencyManagement>";
+        repository.addPom(bom, pom(bom, "").replace("</project>", "<packaging>pom</packaging>" + bomManagement + "</project>"));
+        repository.addPom(managed, pom(managed, ""));
+        repository.addJar(managed, emptyJar());
+
+        Dependency root = new Dependency("org.example", "uses-fixture-bom", "1.0");
+        String importedManagement = "<dependencyManagement><dependencies><dependency>"
+                + "<groupId>org.example</groupId><artifactId>fixture-bom</artifactId><version>1.0</version>"
+                + "<type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement>";
+        String versionlessManaged = "<dependency><groupId>org.other</groupId><artifactId>managed-api</artifactId></dependency>";
+        repository.addPom(root, pom(root, versionlessManaged).replace("</project>", importedManagement + "</project>"));
+        repository.addJar(root, emptyJar());
+        Path project = project(workspace, "imported-bom");
+        writeProjectConfig(project, Map.of(root.key(), root.version()));
+        require(DependencyManager.restore(project) == 0, "A fixed-version BOM did not resolve its managed compile dependency.");
+        Map<?, ?> artifacts = (Map<?, ?>) ProjectConfiguration.read(project.resolve("jnew.lock"), 64 * 1024, "jnew.lock").get("artifacts");
+        require(artifacts.containsKey(managed.coordinate()), "A BOM-managed dependency was omitted from the lockfile.");
+
+        Dependency parent = new Dependency("org.example", "bom-managed-parent", "1.0");
+        Dependency child = new Dependency("org.example", "bom-managed-child", "1.0");
+        repository.addPom(parent, pom(parent, "").replace("</project>", "<packaging>pom</packaging>"
+                + importedManagement + "</project>"));
+        repository.addPom(child, "<project><parent><groupId>org.example</groupId><artifactId>bom-managed-parent</artifactId>"
+                + "<version>1.0</version></parent><artifactId>bom-managed-child</artifactId><dependencies>"
+                + versionlessManaged + "</dependencies></project>");
+        repository.addJar(child, emptyJar());
+        Path inheritedProject = project(workspace, "parent-bom-managed");
+        writeProjectConfig(inheritedProject, Map.of(child.key(), child.version()));
+        require(DependencyManager.restore(inheritedProject) == 0,
+                "A dependency-management BOM imported by a validated parent did not apply to the child POM.");
+        Map<?, ?> inheritedArtifacts = (Map<?, ?>) ProjectConfiguration.read(inheritedProject.resolve("jnew.lock"), 64 * 1024, "jnew.lock").get("artifacts");
+        require(inheritedArtifacts.containsKey(managed.coordinate()), "Parent BOM version management was not inherited.");
+
+        Dependency unmanagedRoot = new Dependency("org.example", "unmanaged-versionless", "1.0");
+        repository.addPom(unmanagedRoot, pom(unmanagedRoot,
+                "<dependency><groupId>org.other</groupId><artifactId>unmanaged-api</artifactId></dependency>")
+                .replace("</project>", importedManagement + "</project>"));
+        Path unmanagedProject = project(workspace, "unmanaged-versionless");
+        String output = capture(() -> CommandParser.execute(new String[]{"add", unmanagedRoot.coordinate()}, unmanagedProject));
+        require(output.contains("no explicit resolvable groupId, artifactId, or version")
+                        && !Files.exists(unmanagedProject.resolve("jnew.lock")),
+                "A dependency without a version in its imported BOM was not rejected fail-closed: " + output);
+    }
+
+    private static void checkDirectVersionConflicts(Path workspace, TestRepository repository) throws Exception {
+        Dependency rootA = new Dependency("org.example", "conflict-root-a", "1.0");
+        Dependency rootB = new Dependency("org.example", "conflict-root-b", "1.0");
+        Dependency oldVersion = new Dependency("org.example", "shared-api", "1.0");
+        Dependency pinnedVersion = new Dependency("org.example", "shared-api", "2.0");
+        repository.addPom(rootA, pom(rootA, dependencyXml(oldVersion, "compile", "")));
+        repository.addPom(rootB, pom(rootB, dependencyXml(pinnedVersion, "runtime", "")));
+        repository.addPom(oldVersion, pom(oldVersion, ""));
+        repository.addPom(pinnedVersion, pom(pinnedVersion, ""));
+        for (Dependency dependency : List.of(rootA, rootB, oldVersion, pinnedVersion)) repository.addJar(dependency, emptyJar());
+
+        Path conflictProject = project(workspace, "unpinned-version-conflict");
+        writeProjectConfig(conflictProject, Map.of(rootA.key(), rootA.version(), rootB.key(), rootB.version()));
+        String conflict = capture(() -> DependencyManager.restore(conflictProject));
+        require(conflict.contains("Conflicting fixed versions") && !Files.exists(conflictProject.resolve("jnew.lock")),
+                "An unpinned transitive version conflict was not rejected.");
+
+        Path pinnedProject = project(workspace, "direct-version-conflict-pin");
+        writeProjectConfig(pinnedProject, Map.of(rootA.key(), rootA.version(), rootB.key(), rootB.version(),
+                pinnedVersion.key(), pinnedVersion.version()));
+        require(DependencyManager.restore(pinnedProject) == 0, "A direct fixed version pin did not resolve the transitive conflict.");
+        Map<?, ?> artifacts = (Map<?, ?>) ProjectConfiguration.read(pinnedProject.resolve("jnew.lock"), 64 * 1024, "jnew.lock").get("artifacts");
+        require(artifacts.containsKey(pinnedVersion.coordinate()) && !artifacts.containsKey(oldVersion.coordinate()),
+                "The explicit direct version pin did not become the sole locked artifact version.");
+    }
+
     private static void checkUnsupportedInheritedDependencies(Path workspace, TestRepository repository) throws Exception {
         Dependency parent = new Dependency("org.example", "runtime-parent", "1.0");
         Dependency inherited = new Dependency("org.example", "parent-runtime", "1.0");
         Dependency child = new Dependency("org.example", "parented", "1.0");
         repository.addPom(parent, pom(parent, dependencyXml(inherited, "compile", "")));
+        repository.addPom(inherited, pom(inherited, ""));
+        repository.addJar(inherited, emptyJar());
         repository.addPom(child, "<project><parent><groupId>org.example</groupId><artifactId>runtime-parent</artifactId>"
                 + "<version>1.0</version></parent><artifactId>parented</artifactId></project>");
+        repository.addJar(child, emptyJar());
         Path parentProject = project(workspace, "inherited-runtime");
-        String parentOutput = capture(() -> CommandParser.execute(new String[]{"add", child.coordinate()}, parentProject));
-        require(parentOutput.contains("inherits compile/runtime dependencies"), "An unsupported parent runtime dependency was silently omitted.");
-        require(!Files.exists(parentProject.resolve("jnew.json")), "An unsupported parent dependency modified jnew.json.");
+        require(CommandParser.execute(new String[]{"add", child.coordinate()}, parentProject) == 0,
+                "An explicit parent compile dependency was not resolved.");
+        Map<?, ?> inheritedArtifacts = (Map<?, ?>) ProjectConfiguration.read(parentProject.resolve("jnew.lock"), 64 * 1024, "jnew.lock").get("artifacts");
+        require(inheritedArtifacts.containsKey(inherited.coordinate()), "An inherited parent dependency was omitted from the lockfile.");
+
+        Dependency versionlessParent = new Dependency("org.example", "versionless-parent", "1.0");
+        Dependency versionlessChild = new Dependency("org.example", "versionless-parent-child", "1.0");
+        repository.addPom(versionlessParent, "<project><groupId>org.example</groupId><artifactId>versionless-parent</artifactId>"
+                + "<version>1.0</version><packaging>pom</packaging><dependencies><dependency>"
+                + "<groupId>org.other</groupId><artifactId>parent-managed-dependency</artifactId></dependency>"
+                + "</dependencies></project>");
+        repository.addPom(versionlessChild, "<project><parent><groupId>org.example</groupId><artifactId>versionless-parent</artifactId>"
+                + "<version>1.0</version></parent><artifactId>versionless-parent-child</artifactId></project>");
+        Path versionlessParentProject = project(workspace, "versionless-parent-dependency");
+        String versionlessOutput = capture(() -> CommandParser.execute(new String[]{"add", versionlessChild.coordinate()}, versionlessParentProject));
+        require(versionlessOutput.contains("no explicit resolvable groupId, artifactId, or version"),
+                "A parent dependency without an explicit version was not rejected: " + versionlessOutput);
+        require(!Files.exists(versionlessParentProject.resolve("jnew.json"))
+                        && !Files.exists(versionlessParentProject.resolve("jnew.lock")),
+                "A versionless parent dependency published configuration or lock data.");
 
         Dependency profiled = new Dependency("org.example", "profiled", "1.0");
         repository.addPom(profiled, pom(profiled, "")
                 .replace("</project>", "<profiles><profile><id>runtime</id><dependencies>"
                         + dependencyXml(inherited, "runtime", "") + "</dependencies></profile></profiles></project>"));
+        repository.addJar(profiled, emptyJar());
         Path profileProject = project(workspace, "profile-dependency");
-        String profileOutput = capture(() -> CommandParser.execute(new String[]{"add", profiled.coordinate()}, profileProject));
-        require(profileOutput.contains("Maven profiles"), "An unsupported profile dependency was silently omitted.");
-        require(!Files.exists(profileProject.resolve("jnew.json")), "An unsupported profile dependency modified jnew.json.");
+        require(CommandParser.execute(new String[]{"add", profiled.coordinate()}, profileProject) == 0,
+                "A dependency-bearing inactive profile blocked the default dependency graph.");
+        Map<?, ?> profileArtifacts = (Map<?, ?>) ProjectConfiguration.read(profileProject.resolve("jnew.lock"), 64 * 1024, "jnew.lock").get("artifacts");
+        require(profileArtifacts.size() == 1 && profileArtifacts.containsKey(profiled.coordinate()),
+                "An inactive Maven profile contributed dependencies to the default graph.");
+
+        Dependency activatedProfile = new Dependency("org.example", "activated-profiled", "1.0");
+        repository.addPom(activatedProfile, pom(activatedProfile, "")
+                .replace("</project>", "<profiles><profile><id>runtime</id><activation><activeByDefault>true</activeByDefault>"
+                        + "</activation><dependencies>" + dependencyXml(inherited, "runtime", "")
+                        + "</dependencies></profile></profiles></project>"));
+        Path activatedProfileProject = project(workspace, "activated-profile-dependency");
+        String profileOutput = capture(() -> CommandParser.execute(new String[]{"add", activatedProfile.coordinate()}, activatedProfileProject));
+        require(profileOutput.contains("activated or conditional Maven profile"), "An activated profile dependency was silently omitted.");
+        require(!Files.exists(activatedProfileProject.resolve("jnew.json")), "An activated profile dependency modified jnew.json.");
 
         Dependency parentA = new Dependency("org.example", "parent-cycle-a", "1.0");
         Dependency parentB = new Dependency("org.example", "parent-cycle-b", "1.0");
@@ -996,8 +1373,9 @@ public final class DependencyManagementRegressionChecks {
         requirePomRejected(workspace, repository, "dependency-management", new Dependency("org.example", "uses-management", "1.0"),
                 pom(new Dependency("org.example", "uses-management", "1.0"), "")
                         .replace("</project>", "<dependencyManagement><dependencies><dependency><groupId>org.example</groupId>"
-                                + "<artifactId>example-bom</artifactId><version>1.0</version><type>pom</type><scope>import</scope>"
-                                + "</dependency></dependencies></dependencyManagement></project>"), "BOM");
+                                + "<artifactId>wrong-import-type</artifactId><version>1.0</version><type>jar</type><scope>import</scope>"
+                                + "</dependency></dependencies></dependencyManagement></project>"),
+                "unsupported dependency-management import");
         requirePomRejected(workspace, repository, "unsupported-scope", new Dependency("org.example", "uses-unknown-scope", "1.0"),
                 pom(new Dependency("org.example", "uses-unknown-scope", "1.0"), dependencyXml(helper, "import", "")), "Unsupported dependency scope");
         requirePomRejected(workspace, repository, "invalid-optional", new Dependency("org.example", "uses-invalid-optional", "1.0"),
@@ -1434,9 +1812,8 @@ public final class DependencyManagementRegressionChecks {
                 + "<version>1.0</version></parent><artifactId>parent-child-two</artifactId></project>");
         repository.addJar(first, emptyJar());
         repository.addJar(second, emptyJar());
-        repository.addJar(parent, emptyJar());
         Path project = project(workspace, "shared-parent-cache");
-        writeProjectConfig(project, Map.of(first.key(), first.version(), second.key(), second.version(), parent.key(), parent.version()));
+        writeProjectConfig(project, Map.of(first.key(), first.version(), second.key(), second.version()));
         require(DependencyManager.restore(project) == 0, "Dependencies with a shared parent POM did not restore.");
         require(repository.count(parent.repositoryPath("pom")) == 1
                         && repository.count(parent.repositoryPath("pom") + ".sha256") == 1,
