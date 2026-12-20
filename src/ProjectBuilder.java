@@ -143,7 +143,7 @@ public final class ProjectBuilder {
         } finally {
             if (dependencyClassPath != null) {
                 try { dependencyClassPath.close(); }
-                catch (IOException e) { System.err.println("Warning: could not remove staged dependency JARs: " + e.getMessage()); }
+                catch (IOException e) { System.err.println("Warning: staged dependency cleanup failed: " + e.getMessage()); }
             }
             if (retainBuildStaging || compiler != null && compiler.isAlive()) {
                 System.err.println("Warning: javac may still be using build staging; retained at '" + stagingRoot + "'.");

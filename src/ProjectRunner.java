@@ -56,13 +56,10 @@ public final class ProjectRunner {
         }
         if (cleanupFailure != null) {
             String cleanupMessage = cleanupFailureMessage(cleanupFailure);
-            if (outcome.exitCode() == 0) {
-                return CommandParser.error("Could not remove staged dependency JARs: " + cleanupMessage, null);
-            }
             String resultDescription = outcome.interrupted()
                     ? " after interrupted execution"
-                    : " after run result " + outcome.exitCode();
-            System.err.println("Error: Staged dependency cleanup also failed" + resultDescription + ": "
+                    : " after application exit code " + outcome.exitCode();
+            System.err.println("Warning: Staged dependency cleanup also failed" + resultDescription + ": "
                     + cleanupMessage);
         }
         return outcome.exitCode();

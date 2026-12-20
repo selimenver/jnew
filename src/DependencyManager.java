@@ -1682,17 +1682,21 @@ final class DependencyManager {
         if (hook != null) {
             stagingCleanupUnavailableHookForTests.remove();
             hook.beforeUnavailableCleanup();
-            throw new IOException("Safe handle-relative staging cleanup is unavailable; refusing path-based deletion and retaining staging at '"
-                    + stagingDirectory + "'.");
+            throw new IOException(unavailableStagingCleanupMessage(stagingDirectory));
         }
         Path directoryName = stagingDirectory.getFileName();
         if (directoryName == null || !directoryName.toString().startsWith(".jnew-classpath-")) {
             throw new IOException("Refusing to remove a path that is not an owned jnew classpath staging directory: " + directory);
         }
         if (!deleteStagedClassPathSecure(stagingDirectory, jars, expectedIdentity)) {
-            throw new IOException("Safe handle-relative staging cleanup is unavailable; refusing path-based deletion and retaining staging at '"
-                    + stagingDirectory + "'.");
+            throw new IOException(unavailableStagingCleanupMessage(stagingDirectory));
         }
+    }
+
+    private static String unavailableStagingCleanupMessage(Path stagingDirectory) {
+        return "Safe handle-relative staging cleanup is unavailable because the filesystem provider does not expose SecureDirectoryStream; "
+                + "staged dependency files were deliberately retained at '" + stagingDirectory
+                + "'. Path-based deletion is refused for safety.";
     }
 
     private static boolean deleteStagedClassPathSecure(Path stagingDirectory, List<Path> jars, StagingIdentity expectedIdentity) throws IOException {
@@ -1781,11 +1785,12 @@ final class DependencyManager {
     private static void verifyStagedDirectoryAttributes(Path directory, BasicFileAttributes attributes, StagingIdentity expectedIdentity) throws IOException {
         verifyStagedDirectoryType(directory, attributes);
         if (expectedIdentity == null || expectedIdentity.fileKey() == null || attributes.fileKey() == null) {
-            throw new IOException("A reliable filesystem file key is unavailable; refusing cleanup and retaining staging at '"
-                    + directory + "'.");
+            throw new IOException("A reliable filesystem file key is unavailable; staged dependency files were deliberately retained at '"
+                    + directory + "' because cleanup could not safely verify directory identity.");
         }
         if (!expectedIdentity.matches(attributes)) {
-            throw new IOException("Staged classpath directory identity changed; refusing cleanup at '" + directory + "'.");
+            throw new IOException("Staged classpath directory identity changed; staged dependency files were deliberately retained at '"
+                    + directory + "'.");
         }
     }
 

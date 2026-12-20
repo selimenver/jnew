@@ -204,16 +204,19 @@ public final class DependencyManagementRegressionChecks {
         int[] runResult = {Integer.MIN_VALUE};
         String runOutput = capture(() -> runResult[0] = CommandParser.execute(new String[]{"run", "--main", "Main"}, project));
         require(runOutput.contains("Running Main"), "jnew run did not launch the dependency-backed application.");
-        if (safeStagingCleanupAvailable(workspace.resolve("cache"))) {
-            require(runResult[0] == 0, "jnew run did not execute with restored dependency JARs.");
-        } else {
-            require(runResult[0] != 0, "A successful dependency-backed run did not report retained staging when safe cleanup was unavailable.");
+        require(runResult[0] == 0, "jnew run did not preserve the successful application's exit result.");
+        if (!safeStagingCleanupAvailable(workspace.resolve("cache"))) {
+            require(runOutput.contains("Warning: Staged dependency cleanup also failed")
+                            && runOutput.contains("deliberately retained")
+                            && runOutput.contains(workspace.resolve("cache").toString()),
+                    "jnew run did not report the retained dependency staging path separately from its successful result.");
         }
         verifyStagingAfterOperation(workspace.resolve("cache"), "The run did not follow the provider's staged-cleanup policy.");
     }
 
     private static void checkRunResultOrdering(Path workspace, Path cache) throws Exception {
         Path template = workspace.resolve("add-restore-reuse");
+        checkBuildCleanupFailure(workspace, cache, template);
         Path nonzero = dependencyRunProject(workspace, template, "run-exit-17", dependencyExitApplicationSource(17, false));
         require(ProjectRunner.run(nonzero, "Main") == 17, "Successful staged cleanup changed the application's exit code 17.");
         verifyStagingAfterOperation(cache, "Exit code 17 run did not follow the provider's staged-cleanup policy.");
@@ -232,8 +235,9 @@ public final class DependencyManagementRegressionChecks {
                 dependencyExitApplicationSource(0, true));
         int[] successResult = {Integer.MIN_VALUE};
         String successOutput = capture(() -> successResult[0] = ProjectRunner.run(successfulCleanupFailure, "Main"));
-        require(successResult[0] != 0, "Successful application plus cleanup failure was not reported as an error.");
-        require(successOutput.contains("Could not remove staged dependency JARs"), "Successful application cleanup error was not reported.");
+        require(successResult[0] == 0, "Cleanup failure replaced the successful application's exit code.");
+        require(successOutput.contains("Staged dependency cleanup also failed after application exit code 0"),
+                "Successful application cleanup failure was not reported separately.");
         require(stagingDirectories(cache).stream().anyMatch(path -> Files.exists(path.resolve("cleanup-marker"), LinkOption.NOFOLLOW_LINKS)),
                 "The successful-app cleanup failure did not retain its staging directory.");
         deleteStagingDirectories(cache);
@@ -263,6 +267,47 @@ public final class DependencyManagementRegressionChecks {
         require(stagingDirectories(cache).stream().anyMatch(path -> Files.exists(path.resolve("cleanup-marker"), LinkOption.NOFOLLOW_LINKS)),
                 "The interrupted cleanup failure did not retain its staging directory.");
         deleteStagingDirectories(cache);
+    }
+
+    private static void checkBuildCleanupFailure(Path workspace, Path cache, Path template) throws Exception {
+        Path project = dependencyRunProject(workspace, template, "build-cleanup-failure",
+                dependencyExitApplicationSource(0, false));
+        List<Path> existingStagingDirectories = stagingDirectories(cache);
+        AtomicReference<Path> retainedDirectory = new AtomicReference<>();
+        Map<String, String> originalJarHashes = new LinkedHashMap<>();
+        DependencyManager.setStagingCleanupUnavailableHookForTests(() -> {
+            Path created = stagingDirectories(cache).stream()
+                    .filter(directory -> !existingStagingDirectories.contains(directory))
+                    .findFirst().orElseThrow(() -> new IOException("The build did not create a dependency staging directory."));
+            retainedDirectory.set(created);
+            try (var entries = Files.list(created)) {
+                for (Path jar : entries.filter(path -> path.getFileName().toString().endsWith(".jar")).toList()) {
+                    originalJarHashes.put(jar.getFileName().toString(), TestRepository.hash(Files.readAllBytes(jar)));
+                }
+            }
+        });
+        int[] buildResult = {Integer.MIN_VALUE};
+        String output;
+        try {
+            output = capture(() -> buildResult[0] = ProjectBuilder.build(project));
+        } finally {
+            DependencyManager.setStagingCleanupUnavailableHookForTests(null);
+        }
+        Path retained = retainedDirectory.get();
+        require(buildResult[0] == 0, "A staged dependency cleanup failure changed a successful build result.");
+        require(output.contains("Build succeeded") && output.contains("Warning: staged dependency cleanup failed"),
+                "A successful build did not report its cleanup failure as a warning.");
+        require(output.contains("deliberately retained") && retained != null && output.contains(retained.toString()),
+                "The build warning did not explain deliberate retention and identify its path.");
+        require(!originalJarHashes.isEmpty(), "The build cleanup fixture did not capture staged JARs.");
+        for (Map.Entry<String, String> jar : originalJarHashes.entrySet()) {
+            Path retainedJar = retained.resolve(jar.getKey());
+            require(Files.isRegularFile(retainedJar, LinkOption.NOFOLLOW_LINKS)
+                            && TestRepository.hash(Files.readAllBytes(retainedJar)).equals(jar.getValue()),
+                    "A staged dependency JAR changed or disappeared after cleanup was refused: " + retainedJar);
+        }
+        deleteTree(retained);
+        System.out.println("Build cleanup failure warning and retained-JAR integrity checks passed.");
     }
 
     private static Path dependencyRunProject(Path workspace, Path template, String name, String source) throws IOException {
