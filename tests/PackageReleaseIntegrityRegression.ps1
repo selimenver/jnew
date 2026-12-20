@@ -1,21 +1,56 @@
 $ErrorActionPreference = 'Stop'
 $repository = Split-Path -Parent $PSScriptRoot
-$jdkCandidates = @(Get-Command javac -All -CommandType Application | ForEach-Object Source)
+$jdkCandidatePaths = [Collections.Generic.List[string]]::new()
+$javaHomeCompiler = $null
 if ($env:JAVA_HOME) {
     $javaHomeCompiler = Join-Path $env:JAVA_HOME 'bin\javac.exe'
-    if (Test-Path -LiteralPath $javaHomeCompiler -PathType Leaf) { $jdkCandidates += $javaHomeCompiler }
+    if (Test-Path -LiteralPath $javaHomeCompiler -PathType Leaf) { $jdkCandidatePaths.Add($javaHomeCompiler) }
 }
+$pathCompilers = @(Get-Command javac -All -CommandType Application -ErrorAction SilentlyContinue)
+foreach ($pathCompiler in $pathCompilers) { $jdkCandidatePaths.Add($pathCompiler.Source) }
+
+function Get-CompilerVersionOutput([string]$CompilerPath) {
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $CompilerPath
+    $startInfo.Arguments = '-version'
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    try {
+        if (-not $process.Start()) { return '' }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) { return '' }
+        return $stdout + "`n" + $stderr
+    } finally { $process.Dispose() }
+}
+
 $jdkCandidates = @(
-    foreach ($candidate in ($jdkCandidates | Select-Object -Unique)) {
-        $version = (& $candidate -version 2>&1 | Out-String)
+    foreach ($candidate in ($jdkCandidatePaths | Select-Object -Unique)) {
+        try { $version = Get-CompilerVersionOutput $candidate } catch { continue }
         $match = [regex]::Match($version, '(?m)\bjavac\s+(\d+)')
         if ($match.Success -and [int]$match.Groups[1].Value -ge 17) {
-            [pscustomobject]@{ Path = $candidate; Major = [int]$match.Groups[1].Value }
+            $isJavaHome = $javaHomeCompiler -and [string]::Equals(
+                [IO.Path]::GetFullPath($candidate),
+                [IO.Path]::GetFullPath($javaHomeCompiler),
+                [StringComparison]::OrdinalIgnoreCase)
+            [pscustomobject]@{
+                Path = $candidate
+                Major = [int]$match.Groups[1].Value
+                IsJavaHome = [bool]$isJavaHome
+            }
         }
     }
 )
 if ($jdkCandidates.Count -eq 0) { throw 'A JDK 17 or newer is required for packaging regressions.' }
-$jdkCommand = ($jdkCandidates | Sort-Object Major -Descending | Select-Object -First 1).Path
+$jdkCommand = ($jdkCandidates | Sort-Object @{ Expression = 'Major'; Descending = $true }, @{ Expression = 'IsJavaHome'; Descending = $true } | Select-Object -First 1).Path
 $jdkBin = Split-Path -Parent $jdkCommand
 $jarCommand = Join-Path $jdkBin 'jar.exe'
 $javaCommand = Join-Path $jdkBin 'java.exe'
@@ -23,6 +58,18 @@ $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('jnew package regression-' + [
 $fixture = Join-Path $testRoot 'repo'
 $passed = 0
 $skipped = 0
+$packageInjectionVariables = @(
+    'JnewPackageReplaceInput', 'JnewPackageRootJar', 'JnewPackageReplacementJar',
+    'JnewPackageMutateStagedJar', 'JnewPackageStageMutationApplied')
+$originalPackageInjectionState = @{}
+foreach ($name in $packageInjectionVariables) {
+    $existingVariable = Get-Variable -Scope Global -Name $name -ErrorAction SilentlyContinue
+    $originalPackageInjectionState[$name] = if ($null -eq $existingVariable) {
+        [pscustomobject]@{ Exists = $false; Value = $null }
+    } else {
+        [pscustomobject]@{ Exists = $true; Value = $existingVariable.Value }
+    }
+}
 
 function Assert-PackageCase([string]$Name, [bool]$Condition, [string]$Details = '') {
     if (-not $Condition) { throw "FAIL: $Name $Details" }
@@ -87,6 +134,12 @@ try {
     [IO.File]::Copy((Join-Path $fixture 'jnew.jar'), $baselineJar)
     $baselineArchiveHash = Get-ArchiveHash
     Assert-PackageCase 'Baseline package embeds the freshly built JAR' ($baselineArchiveHash.Length -eq 64)
+    $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path $fixture 'dist\jnew-windows.zip'))
+    try { $archiveEntries = @($zip.Entries | ForEach-Object FullName | Sort-Object -CaseSensitive) } finally { $zip.Dispose() }
+    $expectedArchiveEntries = @('jnew-windows/install.bat', 'jnew-windows/jnew.bat', 'jnew-windows/jnew.jar',
+        'jnew-windows/uninstall.bat', 'jnew-windows/windows-installer.ps1') | Sort-Object -CaseSensitive
+    Assert-PackageCase 'Windows archive contains only standard forward-slash package entries' `
+        (-not (Compare-Object -ReferenceObject $expectedArchiveEntries -DifferenceObject $archiveEntries -CaseSensitive))
 
     foreach ($mutation in @('class', 'resource', 'missing', 'resource-extra', 'test-entry')) {
         [IO.File]::Copy($baselineJar, (Join-Path $fixture 'jnew.jar'), $true)
@@ -107,19 +160,26 @@ try {
     $global:JnewPackageReplaceInput = $true
     $global:JnewPackageRootJar = Join-Path $fixture 'jnew.jar'
     $global:JnewPackageReplacementJar = $replacementJar
-    function global:Compress-Archive {
-        [CmdletBinding()]
-        param([string[]]$Path, [string]$DestinationPath)
-        if ($global:JnewPackageReplaceInput) {
-            [IO.File]::Copy($global:JnewPackageReplacementJar, $global:JnewPackageRootJar, $true)
-            $global:JnewPackageReplaceInput = $false
-        }
-        Microsoft.PowerShell.Archive\Compress-Archive -Path $Path -DestinationPath $DestinationPath
+    $packageScriptPath = Join-Path $fixture 'package-release.ps1'
+    $originalPackageScript = [IO.File]::ReadAllBytes($packageScriptPath)
+    $packageScriptText = [Text.Encoding]::UTF8.GetString($originalPackageScript)
+    $archiveCall = '    New-WindowsPackageArchive $windowsStage $temporaryArchive $expectedStagedNames'
+    $archiveCallCount = [regex]::Matches($packageScriptText, [regex]::Escape($archiveCall)).Count
+    if ($archiveCallCount -ne 1) {
+        throw "Expected exactly one package archive creation call before source-replacement hook insertion, found $archiveCallCount; fixture script was not modified."
     }
+    $archiveHook = @(
+        '    if ($global:JnewPackageReplaceInput) {'
+        '        [IO.File]::Copy($global:JnewPackageReplacementJar, $global:JnewPackageRootJar, $true)'
+        '        $global:JnewPackageReplaceInput = $false'
+        '    }'
+        $archiveCall
+    ) -join "`r`n"
+    [IO.File]::WriteAllText($packageScriptPath, $packageScriptText.Replace($archiveCall, $archiveHook), [Text.UTF8Encoding]::new($false))
     try {
         & (Join-Path $fixture 'package-release.ps1')
     } finally {
-        Remove-Item Function:\global:Compress-Archive -ErrorAction SilentlyContinue
+        [IO.File]::WriteAllBytes($packageScriptPath, $originalPackageScript)
         $global:JnewPackageReplaceInput = $false
         [IO.File]::Copy($baselineJar, (Join-Path $fixture 'jnew.jar'), $true)
     }
@@ -129,13 +189,50 @@ try {
         $entryStream = $entry.Open()
         try {
             $digest = [Security.Cryptography.SHA256]::Create()
-            try { $archivedHash = [Convert]::ToHexString($digest.ComputeHash($entryStream)) } finally { $digest.Dispose() }
+            try { $archivedHash = [BitConverter]::ToString($digest.ComputeHash($entryStream)).Replace('-', '') } finally { $digest.Dispose() }
         } finally { $entryStream.Dispose() }
     } finally { $zip.Dispose() }
     $expectedHash = (Get-FileHash -LiteralPath $baselineJar -Algorithm SHA256).Hash
     Assert-PackageCase 'Replacing the source JAR after validation leaves the verified staged JAR in the archive' `
         ($archivedHash -ceq $expectedHash)
     $baselineArchiveHash = Get-ArchiveHash
+
+    $distPath = Join-Path $fixture 'dist'
+    $distEntriesBeforeStagedMutation = @(Get-ChildItem -LiteralPath $distPath -Force | ForEach-Object Name | Sort-Object -CaseSensitive)
+    $global:JnewPackageMutateStagedJar = $true
+    $global:JnewPackageStageMutationApplied = $false
+    $packageScriptText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($packageScriptPath))
+    $archiveCallCount = [regex]::Matches($packageScriptText, [regex]::Escape($archiveCall)).Count
+    if ($archiveCallCount -ne 1) {
+        throw "Expected exactly one package archive creation call before staged-JAR hook insertion, found $archiveCallCount; fixture script was not modified."
+    }
+    $stageArchiveHook = @(
+        '    if ($global:JnewPackageMutateStagedJar) {'
+        '        [IO.File]::WriteAllText((Join-Path $windowsStage ''jnew.jar''), ''modified staged payload'', [Text.Encoding]::ASCII)'
+        '        $global:JnewPackageStageMutationApplied = $true'
+        '        $global:JnewPackageMutateStagedJar = $false'
+        '    }'
+        $archiveCall
+    ) -join "`r`n"
+    [IO.File]::WriteAllText($packageScriptPath, $packageScriptText.Replace($archiveCall, $stageArchiveHook), [Text.UTF8Encoding]::new($false))
+    $stagedMutationFailure = $null
+    try {
+        try { & (Join-Path $fixture 'package-release.ps1') | Out-Null } catch { $stagedMutationFailure = $_ }
+    } finally {
+        try { [IO.File]::WriteAllBytes($packageScriptPath, $originalPackageScript) } finally {
+            $stagedMutationApplied = $global:JnewPackageStageMutationApplied
+            $global:JnewPackageMutateStagedJar = $false
+            $global:JnewPackageStageMutationApplied = $false
+        }
+    }
+    Assert-PackageCase 'Replacing the staged JAR after its initial verification is detected' `
+        ($stagedMutationApplied -and $null -ne $stagedMutationFailure -and
+            $stagedMutationFailure.Exception.Message.Contains('JAR artifact verification failed'))
+    $distEntriesAfterStagedMutation = @(Get-ChildItem -LiteralPath $distPath -Force | ForEach-Object Name | Sort-Object -CaseSensitive)
+    Assert-PackageCase 'Staged JAR tampering neither publishes an invalid archive nor leaves temporary package files' `
+        ((Get-ArchiveHash) -ceq $baselineArchiveHash -and
+            -not (Compare-Object -ReferenceObject $distEntriesBeforeStagedMutation -DifferenceObject $distEntriesAfterStagedMutation -CaseSensitive) -and
+            @(Get-ChildItem -LiteralPath $distPath -Directory -Filter '.windows-stage-*').Count -eq 0)
 
     $savedSource = Join-Path $testRoot 'src-saved'
     $outsideSource = Join-Path $testRoot 'outside-source'
@@ -194,8 +291,11 @@ try {
 
     Write-Output "RESULT: $passed Windows package integrity checks passed; $skipped skipped"
 } finally {
-    Remove-Item Function:\global:Compress-Archive -ErrorAction SilentlyContinue
-    Remove-Variable JnewPackageReplaceInput, JnewPackageRootJar, JnewPackageReplacementJar -Scope Global -ErrorAction SilentlyContinue
+    foreach ($name in $packageInjectionVariables) {
+        $state = $originalPackageInjectionState[$name]
+        if ($state.Exists) { Set-Variable -Scope Global -Name $name -Value $state.Value }
+        else { Remove-Variable -Scope Global -Name $name -ErrorAction SilentlyContinue }
+    }
     if ([IO.Directory]::Exists($testRoot)) {
         foreach ($path in @((Join-Path $fixture 'src'), (Join-Path $fixture 'dist'))) {
             if (Test-Path -LiteralPath $path) {

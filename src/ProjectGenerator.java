@@ -314,9 +314,7 @@ public final class ProjectGenerator {
                 </head>
                 <body>
                     <main class="card">
-                        <p class="eyebrow">A tiny JTE website</p>
-                        <h1>Make it count.</h1>
-                        <p class="intro">A button, a little JavaScript, and a counter kept safely on the server.</p>
+                        <h1>a demo counter.</h1>
                         <div class="counter" aria-live="polite">
                             <span id="count">${count}</span>
                             <span class="counter-label">clicks</span>

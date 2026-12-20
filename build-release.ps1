@@ -5,9 +5,33 @@ if ($env:JAVA_HOME) {
     $javaHomeCompiler = Join-Path $env:JAVA_HOME 'bin\javac.exe'
     if (Test-Path -LiteralPath $javaHomeCompiler -PathType Leaf) { $compilerCandidates += $javaHomeCompiler }
 }
+
+function Get-CompilerVersionOutput([string]$CompilerPath) {
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $CompilerPath
+    $startInfo.Arguments = '-version'
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    try {
+        if (-not $process.Start()) { return '' }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) { return '' }
+        return $stdout + "`n" + $stderr
+    } finally { $process.Dispose() }
+}
+
 $validCompilers = @(
     foreach ($candidate in ($compilerCandidates | Select-Object -Unique)) {
-        $versionOutput = (& $candidate -version 2>&1 | Out-String)
+        try { $versionOutput = Get-CompilerVersionOutput $candidate } catch { continue }
         $versionMatch = [regex]::Match($versionOutput, '(?m)\bjavac\s+(\d+)')
         if ($versionMatch.Success -and [int]$versionMatch.Groups[1].Value -ge 17) {
             [pscustomobject]@{ Path = $candidate; Major = [int]$versionMatch.Groups[1].Value }

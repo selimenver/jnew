@@ -12,9 +12,14 @@ $markerStream = [IO.File]::Open($ownerMarker, [IO.FileMode]::CreateNew, [IO.File
 try { $markerStream.Write($markerBytes, 0, $markerBytes.Length) } finally { $markerStream.Dispose() }
 $passed = 0
 $skipped = 0
+$deferSmokeTreeCleanup = $false
 
 function Remove-OwnedSmokeTree {
     if (-not (Test-Path -LiteralPath $script:root)) { return }
+    if ($script:deferSmokeTreeCleanup) {
+        Write-Warning "Leaving smoke-test tree in place because a child process may still be using it: $script:root"
+        return
+    }
     $full = [IO.Path]::GetFullPath($script:root)
     $parent = [IO.Directory]::GetParent($full).FullName.TrimEnd([IO.Path]::DirectorySeparatorChar)
     $validParent = $parent.Equals($script:tempParent, [StringComparison]::OrdinalIgnoreCase)
@@ -52,9 +57,65 @@ function Remove-OwnedSmokeTree {
 function Invoke-Jnew([string]$cwd, [string[]]$arguments) {
     Push-Location $cwd
     try {
-        $output = & $script:javaPath -jar $script:jarPath @arguments 2>&1
-        return [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($output -join "`n") }
+        $result = Invoke-CapturedArgumentList $script:javaPath (@('-jar', $script:jarPath) + $arguments)
+        return [pscustomobject]@{ Code = $result.Code; Text = $result.Text }
     } finally { Pop-Location }
+}
+
+function ConvertTo-WindowsCommandLineArgument([string]$argument) {
+    $builder = [Text.StringBuilder]::new()
+    [void]$builder.Append('"')
+    $backslashes = 0
+    foreach ($character in $argument.ToCharArray()) {
+        if ($character -eq '\') {
+            $backslashes++
+            continue
+        }
+        if ($character -eq '"') {
+            [void]$builder.Append(('\' * (($backslashes * 2) + 1)))
+            [void]$builder.Append('"')
+        } else {
+            if ($backslashes -gt 0) { [void]$builder.Append(('\' * $backslashes)) }
+            [void]$builder.Append($character)
+        }
+        $backslashes = 0
+    }
+    if ($backslashes -gt 0) { [void]$builder.Append(('\' * ($backslashes * 2))) }
+    [void]$builder.Append('"')
+    return $builder.ToString()
+}
+
+function Invoke-CapturedArgumentList([string]$executable, [string[]]$arguments) {
+    $commandLine = ($arguments | ForEach-Object { ConvertTo-WindowsCommandLineArgument $_ }) -join ' '
+    return Invoke-CapturedProcess $executable $commandLine
+}
+
+function Invoke-CapturedProcess([string]$executable, [string]$arguments) {
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $executable
+    $startInfo.Arguments = $arguments
+    $startInfo.WorkingDirectory = (Get-Location).ProviderPath
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    try {
+        if (-not $process.Start()) { throw "Could not start process: $executable" }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        return [pscustomobject]@{
+            Code = $process.ExitCode
+            Stdout = $stdout
+            Stderr = $stderr
+            Text = $stdout + "`n" + $stderr
+        }
+    } finally { $process.Dispose() }
 }
 
 function Assert-Case([string]$name, [bool]$condition, [string]$details = '') {
@@ -65,9 +126,8 @@ function Assert-Case([string]$name, [bool]$condition, [string]$details = '') {
 
 try {
     $r = Invoke-Jnew $root @('--version'); Assert-Case 'version' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.1.1'))
-    $modernJarOutput = & $javaPath -jar $jarPath --version 2>&1
-    $modernJarCode = $LASTEXITCODE
-    Assert-Case 'Actual JAR runs on the selected Java 17+ runtime' ($modernJarCode -eq 0 -and ($modernJarOutput -join "`n").Contains('jnew 1.1.1')) ($modernJarOutput -join "`n")
+    $modernJarResult = Invoke-CapturedArgumentList $javaPath @('-jar', $jarPath, '--version')
+    Assert-Case 'Actual JAR runs on the selected Java 17+ runtime' ($modernJarResult.Code -eq 0 -and $modernJarResult.Text.Contains('jnew 1.1.1')) $modernJarResult.Text
     $adoptiumRoot = Join-Path $env:ProgramFiles 'Eclipse Adoptium'
     $java8Executable = $null
     if (Test-Path -LiteralPath $adoptiumRoot) {
@@ -75,10 +135,8 @@ try {
         if ($java8Home) { $java8Executable = Join-Path $java8Home 'bin\java.exe' }
     }
     if ($java8Executable -and (Test-Path -LiteralPath $java8Executable -PathType Leaf)) {
-        $java8Output = & $java8Executable -jar $jarPath --version 2>&1
-        $java8Code = $LASTEXITCODE
-        $java8Text = $java8Output -join "`n"
-        Assert-Case 'Actual JAR gives the Java 17+ diagnostic on Java 8' ($java8Code -ne 0 -and $java8Text.Contains('requires Java 17 or newer') -and $java8Text.Contains('selected runtime is Java 8') -and -not $java8Text.Contains('UnsupportedClassVersionError')) $java8Text
+        $java8Result = Invoke-CapturedArgumentList $java8Executable @('-jar', $jarPath, '--version')
+        Assert-Case 'Actual JAR gives the Java 17+ diagnostic on Java 8' ($java8Result.Code -ne 0 -and $java8Result.Text.Contains('requires Java 17 or newer') -and $java8Result.Text.Contains('selected runtime is Java 8') -and -not $java8Result.Text.Contains('UnsupportedClassVersionError')) "exit=$($java8Result.Code)`nstdout:`n$($java8Result.Stdout)`nstderr:`n$($java8Result.Stderr)"
     } else {
         $skipped++; Write-Output 'SKIP: Actual JAR on Java 8 (Adoptium Java 8 runtime unavailable)'
     }
@@ -93,10 +151,8 @@ try {
     $bootstrapFixtureJar = Join-Path $bootstrapFixture 'fixture.jar'
     & jar --create --file $bootstrapFixtureJar --manifest (Join-Path $PSScriptRoot 'MANIFEST.MF') -C $bootstrapFixtureClasses .
     if ($LASTEXITCODE -ne 0) { throw 'Could not package the bootstrap exception fixture.' }
-    $fixtureOutput = & $javaPath -jar $bootstrapFixtureJar 2>&1
-    $fixtureCode = $LASTEXITCODE
-    $fixtureText = $fixtureOutput -join "`n"
-    Assert-Case 'Bootstrap preserves Main application exceptions' ($fixtureCode -ne 0 -and $fixtureText.Contains('IllegalStateException: bootstrap exception fixture') -and -not $fixtureText.Contains('jnew could not start its application')) $fixtureText
+    $fixtureResult = Invoke-CapturedArgumentList $javaPath @('-jar', $bootstrapFixtureJar)
+    Assert-Case 'Bootstrap preserves Main application exceptions' ($fixtureResult.Code -ne 0 -and $fixtureResult.Text.Contains('IllegalStateException: bootstrap exception fixture') -and -not $fixtureResult.Text.Contains('jnew could not start its application')) $fixtureResult.Text
     $r = Invoke-Jnew $root @('-v'); Assert-Case 'version alias' ($r.Code -eq 0 -and $r.Text.Contains('jnew 1.1.1'))
     $r = Invoke-Jnew $root @('--help'); Assert-Case 'help' ($r.Code -eq 0 -and $r.Text.Contains('Usage:'))
     $r = Invoke-Jnew $root @(); Assert-Case 'help with no arguments' ($r.Code -eq 0 -and $r.Text.Contains('Usage:'))
@@ -143,13 +199,16 @@ try {
             Assert-Case 'Missing JAVA_HOME falls back to Java on PATH' ($launcherCode -eq 0 -and ($launcher -join "`n").Contains('jnew 1.1.1')) ($launcher -join "`n")
 
             $env:PATH = "$(Join-Path $java8Home 'bin');$savedPath"
-            $launcher = & cmd.exe /d /c ('call "' + $launcherPath + '" --version') 2>&1; $launcherCode = $LASTEXITCODE
-            Assert-Case 'Older Java receives a clear Java 17 requirement diagnostic' ($launcherCode -ne 0 -and ($launcher -join "`n").Contains('requires Java 17 or newer') -and ($launcher -join "`n").Contains('selected runtime is Java 8')) ($launcher -join "`n")
+            $launcherResult = Invoke-CapturedProcess 'cmd.exe' ('/d /c call "' + $launcherPath + '" --version')
+            $launcher = $launcherResult.Text
+            $launcherCode = $launcherResult.Code
+            Assert-Case 'Older Java receives a clear Java 17 requirement diagnostic' ($launcherCode -ne 0 -and $launcher.Contains('requires Java 17 or newer') -and $launcher.Contains('selected runtime is Java 8')) $launcher
 
             $env:JAVA_HOME = $java25Home
             $forwardCommand = 'call "' + (Join-Path $launcherDir 'jnew.bat') + '" new console -n "bad name & echo JNEW_INJECTION"'
-            $launcher = & cmd.exe /d /c $forwardCommand 2>&1; $launcherCode = $LASTEXITCODE
-            $forwardText = $launcher -join "`n"
+            $launcherResult = Invoke-CapturedProcess 'cmd.exe' ('/d /c ' + $forwardCommand)
+            $launcherCode = $launcherResult.Code
+            $forwardText = $launcherResult.Text
             $injectionLine = @($forwardText -split "`r?`n" | Where-Object { $_ -eq 'JNEW_INJECTION' }).Count -gt 0
             Assert-Case 'Launcher forwards spaced and special arguments without shell injection' ($launcherCode -ne 0 -and $forwardText.Contains("'bad name & echo JNEW_INJECTION'") -and -not $injectionLine) $forwardText
 
@@ -158,14 +217,20 @@ try {
             if ($r.Code -ne 0) { throw "Could not prepare launcher exit-code test: $($r.Text)" }
             Set-Content -LiteralPath (Join-Path $exitProject 'src\Main.java') 'public class Main { public static void main(String[] args) { System.exit(23); } }' -Encoding ascii
             Push-Location $exitProject
-            try { $launcher = & cmd.exe /d /c ('call "' + (Join-Path $launcherDir 'jnew.bat') + '" run') 2>&1; $launcherCode = $LASTEXITCODE }
+            try {
+                $launcherResult = Invoke-CapturedProcess 'cmd.exe' ('/d /c call "' + (Join-Path $launcherDir 'jnew.bat') + '" run')
+                $launcher = $launcherResult.Text
+                $launcherCode = $launcherResult.Code
+            }
             finally { Pop-Location }
-            Assert-Case 'Windows launcher propagates the Java application exit code' ($launcherCode -eq 23) ($launcher -join "`n")
+            Assert-Case 'Windows launcher propagates the Java application exit code' ($launcherCode -eq 23) $launcher
 
             $env:PATH = $env:SystemRoot + '\System32'
             $env:JAVA_HOME = Join-Path $root 'missing JAVA_HOME'
-            $launcher = & cmd.exe /d /c ('call "' + $launcherPath + '" --version') 2>&1; $launcherCode = $LASTEXITCODE
-            Assert-Case 'Missing Java has an actionable launcher error' ($launcherCode -ne 0 -and ($launcher -join "`n").Contains('Java was not found') -and ($launcher -join "`n").Contains('JAVA_HOME')) ($launcher -join "`n")
+            $launcherResult = Invoke-CapturedProcess 'cmd.exe' ('/d /c call "' + $launcherPath + '" --version')
+            $launcher = $launcherResult.Text
+            $launcherCode = $launcherResult.Code
+            Assert-Case 'Missing Java has an actionable launcher error' ($launcherCode -ne 0 -and $launcher.Contains('Java was not found') -and $launcher.Contains('JAVA_HOME')) $launcher
         } finally {
             if ($null -eq $savedJavaHome) { Remove-Item Env:JAVA_HOME -ErrorAction SilentlyContinue } else { $env:JAVA_HOME = $savedJavaHome }
             $env:PATH = $savedPath
@@ -236,13 +301,79 @@ try {
     $r = Invoke-Jnew $root @('new','console','-n','TestConsole'); Assert-Case 'existing directory' ($r.Code -ne 0 -and $r.Text.Contains('already exists'))
     $protected = "$root\ProtectedProject"; New-Item -ItemType Directory -Path $protected | Out-Null; Set-Content "$protected\sentinel.txt" 'keep-me'
     $r = Invoke-Jnew $root @('new','console','-n','ProtectedProject'); Assert-Case 'existing project content preserved' ($r.Code -ne 0 -and (Get-Content "$protected\sentinel.txt" -Raw).Trim() -eq 'keep-me')
-    $racing = @()
-    for ($i = 0; $i -lt 4; $i++) {
-        $racing += Start-Process -FilePath $javaPath -ArgumentList @('-jar', "`"$jarPath`"", 'new', 'console', '-n', 'RaceProject') -WorkingDirectory $root -PassThru -NoNewWindow
+    $racing = [Collections.Generic.List[Diagnostics.Process]]::new(4)
+    $raceStartInfo = [Diagnostics.ProcessStartInfo]::new()
+    $raceStartInfo.FileName = $javaPath
+    $raceStartInfo.Arguments = (@('-jar', $jarPath, 'new', 'console', '-n', 'RaceProject') | ForEach-Object { ConvertTo-WindowsCommandLineArgument $_ }) -join ' '
+    $raceStartInfo.WorkingDirectory = $root
+    $raceStartInfo.UseShellExecute = $false
+    $raceFailure = $null
+    $raceCleanupFailures = [Collections.Generic.List[string]]::new()
+    try {
+        for ($i = 0; $i -lt 4; $i++) {
+            $process = [Diagnostics.Process]::new()
+            try {
+                $process.StartInfo = $raceStartInfo
+                if (-not $process.Start()) { throw 'Could not start a concurrent project-creation process.' }
+                $racing.Add($process)
+            } catch {
+                if (-not $racing.Contains($process)) { $process.Dispose() }
+                throw
+            }
+        }
+        foreach ($process in $racing) {
+            if (-not $process.WaitForExit(60000)) {
+                throw "Concurrent project-creation process $($process.Id) exceeded the 60-second timeout."
+            }
+            $process.Refresh()
+        }
+        $raceExitCodes = @($racing | ForEach-Object { $_.ExitCode })
+        $successes = @($raceExitCodes | Where-Object { $_ -eq 0 }).Count
+        $raceProjectExists = Test-Path "$root\RaceProject\src\Main.java"
+        $raceStagingCount = @(Get-ChildItem -Force $root -Directory -Filter '.jnew-project-*').Count
+        Assert-Case 'concurrent project creation has one winner' ($successes -eq 1 -and $raceProjectExists -and $raceStagingCount -eq 0) "exitCodes=$($raceExitCodes -join ',') projectExists=$raceProjectExists stagingCount=$raceStagingCount"
+    } catch {
+        $raceFailure = $_
+    } finally {
+        foreach ($process in $racing) {
+            $processId = -1
+            $processExited = $false
+            $killFailure = $null
+            $waitFailure = $null
+            try {
+                $processId = $process.Id
+                try { $processExited = $process.WaitForExit(30000) }
+                catch { $waitFailure = $_.Exception.Message }
+                if (-not $processExited) {
+                    try { $process.Kill() } catch { $killFailure = $_.Exception.Message }
+                    try { $processExited = $process.WaitForExit(10000) }
+                    catch { $waitFailure = $_.Exception.Message }
+                    if (-not $processExited) {
+                        $script:deferSmokeTreeCleanup = $true
+                        $failure = "Process cleanup failed for PID ${processId}: it did not exit within 10 seconds after termination was requested; leaving the smoke-test tree at $($script:root)."
+                        if ($killFailure) { $failure += " Termination request failed: $killFailure." }
+                        if ($waitFailure) { $failure += " Exit status could not be confirmed: $waitFailure." }
+                        $raceCleanupFailures.Add($failure)
+                    }
+                }
+            } catch {
+                $script:deferSmokeTreeCleanup = $true
+                $processIdText = if ($processId -ge 0) { [string]$processId } else { 'unknown' }
+                $raceCleanupFailures.Add("Process cleanup failed for PID ${processIdText}; exit status could not be confirmed, so the smoke-test tree will be left at $($script:root): $($_.Exception.Message)")
+            } finally {
+                if ($processExited) {
+                    try { $process.Dispose() } catch { $raceCleanupFailures.Add("Process disposal failed for PID ${processId}: $($_.Exception.Message)") }
+                } else {
+                    $script:deferSmokeTreeCleanup = $true
+                }
+            }
+        }
     }
-    Wait-Process -Id $racing.Id
-    $successes = @($racing | Where-Object { $_.ExitCode -eq 0 }).Count
-    Assert-Case 'concurrent project creation has one winner' ($successes -eq 1 -and (Test-Path "$root\RaceProject\src\Main.java") -and @(Get-ChildItem -Force $root -Directory -Filter '.jnew-project-*').Count -eq 0)
+    if ($raceFailure -and $raceCleanupFailures.Count -gt 0) {
+        throw "Concurrent project-creation test failed: $($raceFailure.ToString()). Cleanup failures: $($raceCleanupFailures -join '; ')"
+    }
+    if ($raceFailure) { throw $raceFailure }
+    if ($raceCleanupFailures.Count -gt 0) { throw "Concurrent project-creation cleanup failed: $($raceCleanupFailures -join '; ')" }
     $r = Invoke-Jnew $root @('unknown'); Assert-Case 'unknown command' ($r.Code -ne 0 -and $r.Text.Contains('Unknown command'))
     $terminalArgument = ([string][char]27) + '[2J'
     $r = Invoke-Jnew $root @($terminalArgument); Assert-Case 'terminal controls escaped in errors' ($r.Code -ne 0 -and -not $r.Text.Contains([char]27) -and $r.Text.Contains('\u001B'))
@@ -270,17 +401,25 @@ try {
     $r = Invoke-Jnew $cleanData @('clean'); Assert-Case 'clean preserves non-class content' ($r.Code -eq 0 -and (Test-Path "$cleanData\build\keep.txt") -and -not (Test-Path "$cleanData\build\nested\Generated.class"))
     $r = Invoke-Jnew $root @('build','extra'); Assert-Case 'invalid options' ($r.Code -ne 0)
     $noCompiler = "$root\NoCompiler"; New-Item -ItemType Directory -Path "$noCompiler\src" -Force | Out-Null; Set-Content "$noCompiler\src\Main.java" 'class Main {}'
-    & jlink --add-modules java.base --output "$root\runtime"
+    & jlink --add-modules 'java.base,java.xml' --output "$root\runtime"
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the minimal runtime used by the missing-compiler check.' }
     $runtimeJava = "$root\runtime\bin\java.exe"
+    $runtimeModules = & $runtimeJava --list-modules 2>&1
+    $runtimeModulesCode = $LASTEXITCODE
+    $runtimeModulesText = $runtimeModules -join "`n"
+    Assert-Case 'missing-compiler runtime includes java.xml' ($runtimeModulesCode -eq 0 -and $runtimeModulesText -match '(?m)^java\.xml@') $runtimeModulesText
+    Assert-Case 'missing-compiler runtime excludes jdk.compiler' ($runtimeModulesCode -eq 0 -and $runtimeModulesText -notmatch '(?m)^jdk\.compiler(?:@|$)') $runtimeModulesText
+    Assert-Case 'missing-compiler runtime has no javac executable' (-not (Test-Path -LiteralPath "$root\runtime\bin\javac.exe"))
     $savedPath = $env:PATH
     try {
         $env:PATH = "$root\runtime\bin;$env:SystemRoot\System32"
+        $runtimeJavacCommand = Get-Command javac -CommandType Application -ErrorAction SilentlyContinue
+        Assert-Case 'javac is unavailable on reduced runtime PATH' ($null -eq $runtimeJavacCommand)
         Push-Location $noCompiler
-        try { $missingCompiler = & $runtimeJava -jar $jarPath build 2>&1; $missingCompilerCode = $LASTEXITCODE }
+        try { $missingCompilerResult = Invoke-CapturedArgumentList $runtimeJava @('-jar', $jarPath, 'build') }
         finally { Pop-Location }
     } finally { $env:PATH = $savedPath }
-    Assert-Case 'missing javac' ($missingCompilerCode -ne 0 -and ($missingCompiler -join "`n").Contains('javac')) ($missingCompiler -join "`n")
+    Assert-Case 'missing javac diagnostic' ($missingCompilerResult.Code -ne 0 -and $missingCompilerResult.Text.Contains('Could not safely build the project') -and $missingCompilerResult.Text.Contains('javac') -and -not $missingCompilerResult.Text.Contains('NoClassDefFoundError') -and -not $missingCompilerResult.Text.Contains('ClassNotFoundException')) $missingCompilerResult.Text
     $savedPath = $env:PATH
     try {
         $env:PATH = "$root\runtime\bin;$env:SystemRoot\System32"
@@ -302,7 +441,8 @@ try {
     $r = Invoke-Jnew $configProject @('run'); Assert-Case 'malformed configuration rejected' ($r.Code -ne 0 -and $r.Text.Contains('Invalid jnew.json')) $r.Text
     Set-Content "$configProject\jnew.json" '{ "mainClass": "Main", "mainClass": "Main" }'
     $r = Invoke-Jnew $configProject @('run'); Assert-Case 'duplicate configuration key rejected' ($r.Code -ne 0 -and $r.Text.Contains('duplicate object key')) $r.Text
-    Set-Content "$configProject\jnew.json" '{ "mainClass": "\u１２３４" }'
+    $fullwidthDigits = -join @([char]0xFF11, [char]0xFF12, [char]0xFF13, [char]0xFF14)
+    [IO.File]::WriteAllText((Join-Path $configProject 'jnew.json'), ('{ "mainClass": "\u' + $fullwidthDigits + '" }'), [Text.UTF8Encoding]::new($false))
     $r = Invoke-Jnew $configProject @('run'); Assert-Case 'invalid JSON unicode escape rejected' ($r.Code -ne 0 -and $r.Text.Contains('invalid unicode escape')) $r.Text
     Set-Content "$configProject\jnew.json" '{ "description": "\"mainClass\": \"Missing\"" }'
     $r = Invoke-Jnew $configProject @('run'); Assert-Case 'nested config text is not interpreted' ($r.Code -eq 0 -and $r.Text.Contains('config-ok')) $r.Text

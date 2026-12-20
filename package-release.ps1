@@ -5,9 +5,33 @@ if ($env:JAVA_HOME) {
     $javaHomeCompiler = Join-Path $env:JAVA_HOME 'bin\javac.exe'
     if (Test-Path -LiteralPath $javaHomeCompiler -PathType Leaf) { $compilerCandidates += $javaHomeCompiler }
 }
+
+function Get-CompilerVersionOutput([string]$CompilerPath) {
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $CompilerPath
+    $startInfo.Arguments = '-version'
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    try {
+        if (-not $process.Start()) { return '' }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) { return '' }
+        return $stdout + "`n" + $stderr
+    } finally { $process.Dispose() }
+}
+
 $validCompilers = @(
     foreach ($candidate in ($compilerCandidates | Select-Object -Unique)) {
-        $versionOutput = (& $candidate -version 2>&1 | Out-String)
+        try { $versionOutput = Get-CompilerVersionOutput $candidate } catch { continue }
         $versionMatch = [regex]::Match($versionOutput, '(?m)\bjavac\s+(\d+)')
         if ($versionMatch.Success -and [int]$versionMatch.Groups[1].Value -ge 17) {
             [pscustomobject]@{ Path = $candidate; Major = [int]$versionMatch.Groups[1].Value }
@@ -54,6 +78,26 @@ function Copy-VerifiedInput([string]$Source, [string]$Destination) {
     $attributes = [IO.File]::GetAttributes($Source)
     if (($attributes -band [IO.FileAttributes]::Directory) -ne 0) { throw "Release input is not a regular file: $Source" }
     Invoke-Verifier @('copy-no-follow', $Source, $Destination)
+}
+
+function New-WindowsPackageArchive([string]$SourceDirectory, [string]$DestinationPath, [string[]]$FileNames) {
+    Add-Type -AssemblyName System.IO.Compression
+    $archiveStream = [IO.File]::Open($DestinationPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $archive = $null
+    try {
+        $archive = [IO.Compression.ZipArchive]::new($archiveStream, [IO.Compression.ZipArchiveMode]::Create)
+        foreach ($fileName in $FileNames) {
+            $sourcePath = Join-Path $SourceDirectory $fileName
+            $entry = $archive.CreateEntry(('jnew-windows/' + $fileName), [IO.Compression.CompressionLevel]::Optimal)
+            $sourceStream = [IO.File]::OpenRead($sourcePath)
+            try {
+                $entryStream = $entry.Open()
+                try { $sourceStream.CopyTo($entryStream) } finally { $entryStream.Dispose() }
+            } finally { $sourceStream.Dispose() }
+        }
+    } finally {
+        if ($null -ne $archive) { $archive.Dispose() } else { $archiveStream.Dispose() }
+    }
 }
 
 $dist = Join-Path $root 'dist'
@@ -166,7 +210,7 @@ try {
     Assert-NoReparsePath $stageRoot -MustExist
     Assert-NoReparsePath $windowsStage -MustExist
     if (Test-Path -LiteralPath $temporaryArchive) { throw "Temporary archive path unexpectedly exists: $temporaryArchive" }
-    Compress-Archive -Path $windowsStage -DestinationPath $temporaryArchive
+    New-WindowsPackageArchive $windowsStage $temporaryArchive $expectedStagedNames
     $temporaryArchiveCreated = $true
     Assert-NoReparsePath $dist -MustExist
     Assert-NoReparsePath $temporaryArchive -MustExist
