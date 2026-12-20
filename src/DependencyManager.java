@@ -348,7 +348,7 @@ final class DependencyManager {
             Dependency dependency = Dependency.fromKeyAndVersion(root.getKey(), root.getValue());
             Set<String> visited = new LinkedHashSet<>();
             Set<String> closure = new LinkedHashSet<>();
-            collect(dependency, Set.of(), visited, closure, versions, 0, resolutionSteps, operation);
+            collect(dependency, Set.of(), Set.of(), visited, closure, versions, 0, resolutionSteps, operation);
             List<String> artifacts = closure.stream().sorted().toList();
             roots.put(root.getKey(), new LockedRoot(root.getValue(), artifacts));
         }
@@ -361,12 +361,13 @@ final class DependencyManager {
         return new ResolvedGraph(roots, artifacts);
     }
 
-    private static void collect(Dependency dependency, Set<String> inheritedExclusions, Set<String> visited,
+    private static void collect(Dependency dependency, Set<String> inheritedExclusions, Set<String> edgeExclusions,
+                                Set<String> visited,
                                 Set<String> closure, Map<String, String> versions, int depth, int[] resolutionSteps,
                                 RestoreOperation operation) throws IOException {
         operation.check();
         if (depth > MAX_DEPENDENCY_DEPTH) throw new IOException("Dependency graph exceeds the " + MAX_DEPENDENCY_DEPTH + " level limit.");
-        if (inheritedExclusions.contains(dependency.key())) return;
+        if (isExcluded(inheritedExclusions, dependency)) return;
         if (++resolutionSteps[0] > MAX_RESOLUTION_STEPS) throw new IOException("Dependency graph exceeds the " + MAX_RESOLUTION_STEPS + " resolution-step limit.");
         String previousVersion = versions.putIfAbsent(dependency.key(), dependency.version());
         if (previousVersion != null && !previousVersion.equals(dependency.version())) {
@@ -375,13 +376,27 @@ final class DependencyManager {
         }
         if (versions.size() > MAX_ARTIFACTS) throw new IOException("Resolved dependency graph exceeds " + MAX_ARTIFACTS + " artifacts.");
         closure.add(dependency.coordinate());
-        String identity = dependency.coordinate() + "|" + String.join(",", inheritedExclusions.stream().sorted().toList());
+        String identity = dependency.coordinate() + "|" + String.join(",", inheritedExclusions.stream().sorted().toList())
+                + "|" + String.join(",", edgeExclusions.stream().sorted().toList());
         if (!visited.add(identity)) return;
+        if (edgeExclusions.contains("*:*")) return;
+        Set<String> childExclusions = new LinkedHashSet<>(inheritedExclusions);
+        childExclusions.addAll(edgeExclusions);
         for (PomDependency child : readPomDependencies(dependency, operation)) {
-            Set<String> exclusions = new LinkedHashSet<>(inheritedExclusions);
-            exclusions.addAll(child.exclusions());
-            collect(child.dependency(), exclusions, visited, closure, versions, depth + 1, resolutionSteps, operation);
+            collect(child.dependency(), childExclusions, child.exclusions(), visited, closure, versions,
+                    depth + 1, resolutionSteps, operation);
         }
+    }
+
+    private static boolean isExcluded(Set<String> exclusions, Dependency dependency) {
+        for (String exclusion : exclusions) {
+            int separator = exclusion.indexOf(':');
+            String groupId = exclusion.substring(0, separator);
+            String artifactId = exclusion.substring(separator + 1);
+            if ((groupId.equals("*") || groupId.equals(dependency.groupId()))
+                    && (artifactId.equals("*") || artifactId.equals(dependency.artifactId()))) return true;
+        }
+        return false;
     }
 
     private static List<PomDependency> readPomDependencies(Dependency dependency, RestoreOperation operation) throws IOException {
@@ -478,7 +493,7 @@ final class DependencyManager {
                         validateUniqueChildren(exclusion, "exclusion in POM for " + dependency.coordinate());
                         String excludedGroup = interpolate(text(exclusion, "groupId"), properties);
                         String excludedArtifact = interpolate(text(exclusion, "artifactId"), properties);
-                        exclusions.add(Dependency.parseKey(excludedGroup + ":" + excludedArtifact));
+                        exclusions.add(Dependency.parseExclusionKey(excludedGroup + ":" + excludedArtifact));
                     }
                 }
                 result.add(new PomDependency(child, exclusions));
@@ -672,8 +687,26 @@ final class DependencyManager {
     }
 
     private static void rejectUnsupportedPomFeatures(Element project, String description) throws IOException {
-        if (child(project, "dependencyManagement") != null) {
-            throw new IOException("POM for " + description + " declares dependencyManagement, which jnew does not support.");
+        Element management = child(project, "dependencyManagement");
+        if (management != null) {
+            validateUniqueChildren(management, "dependencyManagement in POM for " + description);
+            childrenOnly(management, "dependencies", "dependencyManagement in POM for " + description);
+            Element managedDependencies = child(management, "dependencies");
+            for (Element managed : childrenOnly(managedDependencies, "dependency",
+                    "dependencyManagement in POM for " + description)) {
+                validateDependencyFields(managed, "dependencyManagement in POM for " + description);
+                String scope = text(managed, "scope");
+                String type = text(managed, "type");
+                if (scope.equals("import") || type.equals("pom")) {
+                    throw new IOException("POM for " + description + " imports a dependency-management BOM, which jnew does not support.");
+                }
+                try {
+                    Dependency.of(text(managed, "groupId"), text(managed, "artifactId"), text(managed, "version"));
+                } catch (IOException e) {
+                    throw new IOException("POM for " + description
+                            + " has unresolved or unsupported dependencyManagement coordinates; managed dependency versions are not applied.", e);
+                }
+            }
         }
         Element distribution = child(project, "distributionManagement");
         if (distribution != null && child(distribution, "relocation") != null) {

@@ -1,20 +1,33 @@
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 
 public final class ProjectBuilder {
     private static final long COMPILER_GRACEFUL_TERMINATION_MILLIS = 1_000;
     private static final long COMPILER_FORCED_TERMINATION_MILLIS = 5_000;
+    private static final String MANAGED_RESOURCES_FILE = ".jnew-managed-resources";
+    private static final String MANAGED_RESOURCES_HEADER = "jnew-managed-resources-v1\n";
+    private static final long MAX_MANAGED_RESOURCES_FILE_BYTES = 16L * 1024 * 1024;
 
     private ProjectBuilder() { }
 
@@ -63,9 +76,11 @@ public final class ProjectBuilder {
         }
 
         ProjectFileSafety.TreeSnapshot existingBuild = null;
+        Map<String, String> previousManagedResources = Map.of();
         try {
             if (Files.exists(buildDir, LinkOption.NOFOLLOW_LINKS)) {
                 existingBuild = ProjectFileSafety.inspectTree(buildDir, projectRoot, ProjectFileSafety.MAX_BUILD_TREE_BYTES);
+                previousManagedResources = readManagedResources(existingBuild);
             }
         } catch (IOException | ArithmeticException | SecurityException e) {
             return CommandParser.error("Could not safely use the existing build directory: " + e.getMessage(), "Remove links, mount points, or special files from build before retrying.");
@@ -123,7 +138,9 @@ public final class ProjectBuilder {
             if (result != 0) {
                 return CommandParser.error("Compilation failed (javac exit code " + result + ").", "Fix the compiler errors above and run 'jnew build' again.");
             }
-            if (existingBuild != null) preserveNonClassFiles(existingBuild, staging);
+            if (existingBuild != null) preserveNonClassFiles(existingBuild, staging, previousManagedResources);
+            Map<String, String> managedResources = stageResources(sourceDir, sourceTree.files(), staging);
+            writeManagedResources(staging, managedResources);
             validateClassOutput(staging, projectRoot);
             publishBuild(projectRoot, staging, buildDir, existingBuild != null);
             System.out.println("Build succeeded. Classes are in 'build'.");
@@ -205,17 +222,23 @@ public final class ProjectBuilder {
         return termination;
     }
 
-    private static void preserveNonClassFiles(ProjectFileSafety.TreeSnapshot oldBuild, Path staging) throws IOException {
+    private static void preserveNonClassFiles(ProjectFileSafety.TreeSnapshot oldBuild, Path staging,
+                                              Map<String, String> managedResources) throws IOException {
         for (Path directory : oldBuild.directories()) {
             Path relative = oldBuild.root().relativize(directory);
             if (!relative.toString().isEmpty()) Files.createDirectories(staging.resolve(relative));
         }
         for (Path file : oldBuild.files()) {
             if (file.getFileName().toString().endsWith(".class")) continue;
+            Path relative = oldBuild.root().relativize(file);
+            String relativeName = managedResourceName(relative);
+            if (relativeName.equals(MANAGED_RESOURCES_FILE)) continue;
             var attributes = Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
             ProjectFileSafety.rejectSpecial(file, attributes);
             if (!attributes.isRegularFile()) throw new IOException("Unexpected non-regular build file: " + file);
-            Path target = staging.resolve(oldBuild.root().relativize(file));
+            String previousHash = managedResources.get(relativeName);
+            if (previousHash != null && previousHash.equals(sha256(file))) continue;
+            Path target = staging.resolve(relative);
             Files.createDirectories(target.getParent());
             Files.copy(file, target, LinkOption.NOFOLLOW_LINKS, StandardCopyOption.COPY_ATTRIBUTES);
         }
@@ -259,6 +282,181 @@ public final class ProjectBuilder {
             staged.add(destination);
         }
         return staged;
+    }
+
+    private static Map<String, String> stageResources(Path sourceRoot, List<Path> files, Path outputRoot) throws IOException {
+        long totalBytes = 0;
+        Map<String, String> managedResources = new TreeMap<>();
+        List<Path> orderedFiles = files.stream().sorted(Comparator.comparing(file ->
+                sourceRoot.relativize(file).toString().replace(file.getFileSystem().getSeparator(), "/"))).toList();
+        for (Path source : orderedFiles) {
+            String fileName = source.getFileName().toString();
+            if (fileName.endsWith(".java")) continue;
+            if (fileName.toLowerCase(java.util.Locale.ROOT).endsWith(".class")) {
+                throw new IOException("Source resources must not provide compiled class files: " + source);
+            }
+            var attributes = Files.readAttributes(source, java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            ProjectFileSafety.rejectSpecial(source, attributes);
+            if (!attributes.isRegularFile() || attributes.size() > ProjectFileSafety.MAX_SOURCE_FILE_BYTES) {
+                throw new IOException("Source resource changed or exceeded its limit while staging: " + source);
+            }
+            Path relative = sourceRoot.relativize(source);
+            String relativeName = managedResourceName(relative);
+            if (relativeName.equals(MANAGED_RESOURCES_FILE)) {
+                throw new IOException("Source resources may not use the reserved build metadata path: " + source);
+            }
+            Path destination = outputRoot.resolve(relative).normalize();
+            if (!destination.startsWith(outputRoot)) throw new IOException("Source resource escapes the build output directory: " + source);
+            Files.createDirectories(destination.getParent());
+            if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) {
+                var existing = Files.readAttributes(destination, java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                ProjectFileSafety.rejectSpecial(destination, existing);
+                if (!existing.isRegularFile()) throw new IOException("Source resource conflicts with build output: " + destination);
+            }
+            long copiedBytes = 0;
+            try (InputStream input = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS);
+                 OutputStream output = Files.newOutputStream(destination, java.nio.file.StandardOpenOption.CREATE,
+                         java.nio.file.StandardOpenOption.TRUNCATE_EXISTING, java.nio.file.StandardOpenOption.WRITE)) {
+                byte[] buffer = new byte[8_192];
+                int read;
+                while ((read = input.read(buffer)) != -1) {
+                    copiedBytes += read;
+                    totalBytes += read;
+                    if (copiedBytes > ProjectFileSafety.MAX_SOURCE_FILE_BYTES
+                            || totalBytes > ProjectFileSafety.MAX_TOTAL_SOURCE_BYTES) {
+                        throw new IOException("Source resources exceeded the input size limit while staging: " + source);
+                    }
+                    output.write(buffer, 0, read);
+                }
+            }
+            var copied = Files.readAttributes(destination, java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            ProjectFileSafety.rejectSpecial(destination, copied);
+            if (!copied.isRegularFile() || copied.size() != copiedBytes) {
+                throw new IOException("Could not safely stage source resource: " + source);
+            }
+            managedResources.put(relativeName, sha256(destination));
+        }
+        return managedResources;
+    }
+
+    private static Map<String, String> readManagedResources(ProjectFileSafety.TreeSnapshot build) throws IOException {
+        Path manifest = build.root().resolve(MANAGED_RESOURCES_FILE);
+        if (!Files.exists(manifest, LinkOption.NOFOLLOW_LINKS)) return Map.of();
+        var attributes = Files.readAttributes(manifest, java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        ProjectFileSafety.rejectSpecial(manifest, attributes);
+        if (!attributes.isRegularFile() || attributes.size() > MAX_MANAGED_RESOURCES_FILE_BYTES) {
+            throw new IOException("Managed-resource metadata is not a bounded regular file: " + manifest);
+        }
+        byte[] bytes;
+        try (InputStream input = Files.newInputStream(manifest, LinkOption.NOFOLLOW_LINKS)) {
+            bytes = input.readNBytes((int) MAX_MANAGED_RESOURCES_FILE_BYTES + 1);
+        }
+        if (bytes.length > MAX_MANAGED_RESOURCES_FILE_BYTES) {
+            throw new IOException("Managed-resource metadata exceeds its size limit: " + manifest);
+        }
+        final String text;
+        try {
+            text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
+        } catch (CharacterCodingException e) {
+            throw new IOException("Managed-resource metadata is not valid UTF-8: " + manifest, e);
+        }
+        if (!text.startsWith(MANAGED_RESOURCES_HEADER) || !text.endsWith("\n")) {
+            throw new IOException("Managed-resource metadata has an invalid format: " + manifest);
+        }
+        Map<String, String> resources = new TreeMap<>();
+        String previousName = null;
+        String entriesText = text.length() == MANAGED_RESOURCES_HEADER.length()
+                ? "" : text.substring(MANAGED_RESOURCES_HEADER.length(), text.length() - 1);
+        String[] lines = entriesText.isEmpty() ? new String[0] : entriesText.split("\n", -1);
+        if (lines.length > ProjectFileSafety.MAX_TREE_ENTRIES) {
+            throw new IOException("Managed-resource metadata contains too many entries: " + manifest);
+        }
+        for (String line : lines) {
+            int separator = line.indexOf(':');
+            if (separator <= 0 || !line.substring(0, separator).matches("[A-Za-z0-9_-]+")
+                    || !line.substring(separator + 1).matches("[0-9a-f]{64}")) {
+                throw new IOException("Managed-resource metadata contains an invalid entry: " + manifest);
+            }
+            final String decodedName;
+            try {
+                byte[] nameBytes = Base64.getUrlDecoder().decode(line.substring(0, separator));
+                decodedName = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(nameBytes)).toString();
+                if (!Base64.getUrlEncoder().withoutPadding().encodeToString(nameBytes).equals(line.substring(0, separator))) {
+                    throw new IllegalArgumentException("Non-canonical managed-resource path encoding.");
+                }
+            } catch (IllegalArgumentException | CharacterCodingException e) {
+                throw new IOException("Managed-resource metadata contains an invalid path: " + manifest, e);
+            }
+            Path relative;
+            try {
+                relative = Path.of(decodedName);
+            } catch (RuntimeException e) {
+                throw new IOException("Managed-resource metadata contains an invalid path: " + manifest, e);
+            }
+            if (relative.isAbsolute() || relative.getNameCount() == 0
+                    || !managedResourceName(relative).equals(decodedName)
+                    || decodedName.equals(MANAGED_RESOURCES_FILE)
+                    || previousName != null && previousName.compareTo(decodedName) >= 0) {
+                throw new IOException("Managed-resource metadata contains an unsafe or duplicate path: " + manifest);
+            }
+            previousName = decodedName;
+            resources.put(decodedName, line.substring(separator + 1));
+        }
+        return Map.copyOf(resources);
+    }
+
+    private static void writeManagedResources(Path outputRoot, Map<String, String> resources) throws IOException {
+        StringBuilder text = new StringBuilder(MANAGED_RESOURCES_HEADER);
+        for (Map.Entry<String, String> entry : new TreeMap<>(resources).entrySet()) {
+            String encodedName = Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(entry.getKey().getBytes(StandardCharsets.UTF_8));
+            int entryLength = encodedName.length() + 1 + entry.getValue().length() + 1;
+            if (text.length() > MAX_MANAGED_RESOURCES_FILE_BYTES - entryLength) {
+                throw new IOException("Managed-resource metadata exceeds its size limit.");
+            }
+            text.append(encodedName).append(':').append(entry.getValue()).append('\n');
+        }
+        byte[] bytes = text.toString().getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > MAX_MANAGED_RESOURCES_FILE_BYTES) {
+            throw new IOException("Managed-resource metadata exceeds its size limit.");
+        }
+        Path manifest = outputRoot.resolve(MANAGED_RESOURCES_FILE);
+        Files.write(manifest, bytes, java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE);
+        var attributes = Files.readAttributes(manifest, java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        ProjectFileSafety.rejectSpecial(manifest, attributes);
+        if (!attributes.isRegularFile() || attributes.size() != bytes.length) {
+            throw new IOException("Could not safely write managed-resource metadata: " + manifest);
+        }
+    }
+
+    private static String managedResourceName(Path relative) throws IOException {
+        if (relative.isAbsolute() || relative.getNameCount() == 0) {
+            throw new IOException("Managed resource path must be relative: " + relative);
+        }
+        for (Path part : relative) {
+            String name = part.toString();
+            if (name.isEmpty() || name.equals(".") || name.equals("..")) {
+                throw new IOException("Managed resource path is not normalized: " + relative);
+            }
+        }
+        return relative.toString().replace(relative.getFileSystem().getSeparator(), "/");
+    }
+
+    private static String sha256(Path file) throws IOException {
+        final MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IOException("SHA-256 is unavailable while tracking build resources.", e);
+        }
+        try (InputStream input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+            byte[] buffer = new byte[8_192];
+            int read;
+            while ((read = input.read(buffer)) != -1) digest.update(buffer, 0, read);
+        }
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     private static void validateClassOutput(Path classes, Path projectRoot) throws IOException {

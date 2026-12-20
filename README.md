@@ -52,8 +52,10 @@ jnew run
 | `jnew list` | List the available templates. |
 | `jnew new console -n MyApp` | Create a console application. |
 | `jnew new library -n MyLibrary` | Create a reusable Java library. |
+| `jnew new web -n MyWebsite` | Create a loopback JTE website with an interactive counter. |
 | `jnew new console -n MyApp --git` | Create a console application and initialize an empty Git repository. |
 | `jnew new library -n MyLibrary --git` | Create a library and initialize an empty Git repository. |
+| `jnew new web -n MyWebsite --git` | Create a web project and initialize an empty Git repository. |
 | `jnew build` | Compile Java files recursively from `src` into `build`. |
 | `jnew run` | Build and run the single detected entry point. |
 | `jnew run --main example.app.Main` | Build and run the selected fully qualified class. |
@@ -90,7 +92,7 @@ jnew resolves Java dependencies itself using Java standard-library APIs; it does
 }
 ```
 
-JTE 3.2.5 is compatible with Java 17 and its Maven Central POM requires `gg.jte:jte-runtime:3.2.5` and `gg.jte:jte-extension-api:3.2.5`; the extension API also requires `jte-runtime`. jnew resolves all three artifacts. Use `jnew add gg.jte:jte:3.2.5` to declare and restore this dependency, or edit the `dependencies` object and run `jnew restore`. `jnew remove gg.jte:jte` updates the declaration and lockfile, and `jnew deps list` shows direct declarations.
+JTE 3.2.5 is compatible with Java 17 and its Maven Central POM requires `gg.jte:jte-runtime:3.2.5` and `gg.jte:jte-extension-api:3.2.5`; the extension API also requires `jte-runtime`. jnew resolves these runtime artifacts. Projects using `.kte` templates must also declare `gg.jte:jte-kotlin:3.2.5`; it brings the Kotlin compiler and its runtime dependency graph so JTE can compile Kotlin templates on demand. Use `jnew add gg.jte:jte:3.2.5` for Java `.jte` templates, or declare the Kotlin module as well for `.kte` templates. `jnew remove gg.jte:jte` updates the declaration and lockfile, and `jnew deps list` shows direct declarations.
 
 `jnew.lock` records each direct dependency's resolved artifact closure and SHA-256 hashes. `jnew restore` uses a matching lockfile to restore missing JARs without re-resolving versions; if the declared dependencies changed, it resolves their POMs and writes a new lockfile. Downloaded files are checked against repository `.sha256` files when available, and their computed hashes are recorded in the lockfile and local cache. Cached JARs are reused only after their recorded or repository-provided hash matches. These SHA-256 checks verify JAR bytes against the lockfile; the lockfile itself is not cryptographically signed or independently tamper-proof. Review `jnew.lock` changes and commit the file to version control so its contents can be audited and protected by the repository's normal review process.
 
@@ -106,11 +108,13 @@ Project configuration and lockfile writes stage complete content and use `ATOMIC
 
 Dependency staging cleanup deletes JAR entries relative to an open `SecureDirectoryStream` where available. The standard Windows Java filesystem provider does not expose this capability, so jnew deliberately retains staged dependency files and reports the reason and exact directory rather than falling back to unsafe path-based deletion. This is a security fallback, not a dependency, compilation, or execution failure: builds can succeed with a cleanup warning, and runs preserve the application's actual exit code while reporting cleanup failures separately. Previously retained staging directories are never removed automatically; review the reported path before manual cleanup. Java cannot bind removal of the staging directory name itself to the verified identity on every provider; a same-user process able to modify the private cache can race that final name removal, which may fail or remove an empty replacement directory, but cleanup is non-recursive and does not delete files within a replacement directory.
 
-The POM resolver intentionally supports a small subset: explicit fixed-version JAR dependencies in compile/runtime scope, local POM properties (including `${project.version}`), optional dependencies, and exclusions. It rejects duplicate or unknown dependency fields, unsupported scopes and dependency types, mismatched artifact coordinates, duplicate dependency entries, unresolved compile/runtime versions, and conflicting transitive versions rather than guessing. Parent POM coordinates and cycles are checked; parent POMs declaring inherited compile/runtime dependencies fail closed. Parent property inheritance, `dependencyManagement`/BOM imports, profile dependencies, relocation, version ranges, classifiers, system scope/path, plugins, and non-JAR packaging/types are not implemented. POMs requiring those features fail with an explanation instead of silently omitting dependencies. JAR names, duplicate entries, declared and actual expanded sizes, and entry CRCs are checked before a JAR is cached or staged. Projects with no dependencies continue to build and run without a lockfile.
+The POM resolver intentionally supports a small subset: explicit fixed-version JAR dependencies in compile/runtime scope, local POM properties (including `${project.version}`), optional dependencies, and exact or wildcard Maven exclusions. Exclusions apply to transitive descendants, not to the dependency that declares the exclusion. Dependency-management metadata is validated but its versions are not applied; dependencies relying on a managed version and imported BOMs are rejected. The resolver also rejects duplicate or unknown dependency fields, unsupported scopes and dependency types, mismatched artifact coordinates, duplicate dependency entries, unresolved compile/runtime versions, and conflicting transitive versions rather than guessing. Parent POM coordinates and cycles are checked; parent POMs declaring inherited compile/runtime dependencies fail closed. Parent property inheritance, imported BOMs, profile dependencies, relocation, version ranges, classifiers, system scope/path, plugins, and non-JAR packaging/types are not implemented. POMs requiring those features fail with an explanation instead of silently omitting dependencies. JAR names, duplicate entries, declared and actual expanded sizes, and entry CRCs are checked before a JAR is cached or staged. Projects with no dependencies continue to build and run without a lockfile.
 
 ## Generated projects
 
-Each generated project contains `src`, `.gitignore`, and `README.md`. Console projects print `Hello, World!`. Library projects contain an example public class and `hello()` method. Project names must be valid Java identifiers. jnew will not overwrite an existing path.
+Builds record source-managed resources and their content hashes. On rebuild, an unchanged output whose source was deleted or renamed is omitted; modified managed outputs with no current source and untracked user-created files are preserved, while current source content wins at matching paths. Existing `build` directories created before this metadata was introduced have no reliable resource provenance, so jnew preserves their non-class files rather than guessing; review and remove stale resources from those legacy builds manually if needed.
+
+Each generated project contains `src`, `.gitignore`, and `README.md`. Console projects print `Hello, World!`. Library projects contain an example public class and `hello()` method. Web projects use Java's built-in `HttpServer`, JTE 3.2.5 with its `.kte` compiler module, and a server-side counter with a fetch-based increment button. They bind to `127.0.0.1` by default and select an available port; the URL is printed at startup. Set `PORT` to a specific port if needed. Run `jnew restore` before `jnew build` or `jnew run` to download JTE and its Kotlin compiler dependencies and create the lockfile. Non-Java files under `src` are copied into `build` as runtime classpath resources, allowing the JTE template and public assets to load from the generated build. Project names must be valid Java identifiers. jnew will not overwrite an existing path.
 
 The optional `--git` flag requires Git to be installed and available on `PATH`. jnew initializes the repository in the generated project; it does not stage files or create a commit. If Git is unavailable or initialization fails, generation fails and the incomplete project is discarded.
 
@@ -149,6 +153,7 @@ $sources = @((Get-ChildItem .\src -Filter *.java -File).FullName) + @((Get-Child
 & "$env:JAVA_HOME\bin\javac.exe" --release 17 -Xlint:all -d .\build\dependency-test-classes $sources
 & "$env:JAVA_HOME\bin\java.exe" -cp .\build\dependency-test-classes DependencyManagementRegressionChecks
 & "$env:JAVA_HOME\bin\java.exe" -cp .\build\dependency-test-classes DependencyManagementRegressionChecks real-central-jte
+& "$env:JAVA_HOME\bin\java.exe" -cp .\build\dependency-test-classes WebTemplateRegressionChecks
 ```
 
 On Linux, use the matching JDK commands:
@@ -158,7 +163,10 @@ mkdir -p build/dependency-test-classes
 javac --release 17 -Xlint:all -d build/dependency-test-classes src/*.java tests/*.java
 java -cp build/dependency-test-classes DependencyManagementRegressionChecks
 java -cp build/dependency-test-classes DependencyManagementRegressionChecks real-central-jte
+java -cp build/dependency-test-classes WebTemplateRegressionChecks
 ```
+
+`WebTemplateRegressionChecks` generates both web variants, restores the JTE/Kotlin template graph from Maven Central, builds and runs a generated site, and sends HTTP requests using an ephemeral port. It also checks the existing console and library templates, Git initialization without staging or commits, static assets, invalid routes/methods, concurrent counter updates, and interrupted-run cleanup.
 
 Do not package a JAR created by manually archiving an existing `build/` directory: it may contain stale classes or test output. The default release packaging workflows independently compile into fresh temporary output and compare the complete entry set and every JAR entry's SHA-256 against that output. Linux prebuilt mode instead checks the supplied JAR's expected SHA-256, complete production class inventory, manifest, and resource contents against a fresh local production build; it then stages the no-follow copy and rechecks its hash and inventory in the final archive. Test classes, missing entries, duplicate or unsafe entries, and unexpected resources fail closed in either mode.
 

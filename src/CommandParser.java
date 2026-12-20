@@ -146,7 +146,7 @@ public final class CommandParser {
 
     private static String commandUsage(String command) {
         return switch (command) {
-            case "new" -> "new <console|library> -n <name> [--git]";
+            case "new" -> "new <console|library|web> -n <name> [--git]";
             case "run" -> "run [--main <fully-qualified-class>]";
             case "add" -> "add <group:artifact:version>";
             case "remove" -> "remove <group:artifact>";
@@ -164,7 +164,7 @@ public final class CommandParser {
                 Usage: jnew <command> [options]
                 
                 Commands:
-                  new <template> -n <name> [--git]  Create a project; optionally initialize Git
+                  new <console|library|web> -n <name> [--git]  Create a project; optionally initialize Git
                   list                      List available templates
                   build                     Compile sources from ./src into ./build
                   run [--main <class>]      Build and run a project entry point

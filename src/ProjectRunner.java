@@ -12,12 +12,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 public final class ProjectRunner {
     private static final long GRACEFUL_TERMINATION_MILLIS = 1_000;
     private static final long FORCED_TERMINATION_MILLIS = 5_000;
+    private static volatile Consumer<Process> processStartObserverForTests;
 
     private ProjectRunner() { }
+
+    static void setProcessStartObserverForTests(Consumer<Process> observer) {
+        processStartObserverForTests = observer;
+    }
 
     public static int run(String requestedMain) {
         return run(Path.of("").toAbsolutePath().normalize(), requestedMain);
@@ -111,6 +117,8 @@ public final class ProjectRunner {
             process = new ProcessBuilder(ProjectBuilder.javaTool("java"), "-cp", DependencyManager.classPathString(buildDir, dependencyJars), mainClass)
                     .directory(root.toFile()).inheritIO().start();
             dependencyClassPath.trackProcess(process);
+            Consumer<Process> observer = processStartObserverForTests;
+            if (observer != null) observer.accept(process);
             return new RunOutcome(process.waitFor(), false);
         } catch (IOException | SecurityException | IllegalArgumentException e) {
             return new RunOutcome(CommandParser.error("Could not start the Java application: " + e.getMessage(), "Install a JDK or Java runtime and make sure java is on PATH."), false);

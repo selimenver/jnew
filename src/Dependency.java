@@ -21,6 +21,14 @@ record Dependency(String groupId, String artifactId, String version) implements 
         return parts[0] + ":" + parts[1];
     }
 
+    static String parseExclusionKey(String key) throws IOException {
+        String[] parts = key == null ? new String[0] : key.split(":", -1);
+        if (parts.length != 2) throw new IOException("Dependency exclusions must use group:artifact form: " + key);
+        if (!parts[0].equals("*")) validateGroup(parts[0]);
+        if (!parts[1].equals("*")) validateArtifact(parts[1]);
+        return parts[0] + ":" + parts[1];
+    }
+
     static Dependency fromKeyAndVersion(String key, String version) throws IOException {
         String validKey = parseKey(key);
         return parse(validKey + ":" + version);

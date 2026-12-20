@@ -89,6 +89,7 @@ public final class DependencyManagementRegressionChecks {
             checkConcurrentDependencyRuns(workspace, cache);
             checkAddRemoveAndConfigPreservation(workspace, repository);
             checkJteRuntimeGraph(workspace, repository);
+            checkWildcardExclusions(workspace, repository);
             checkInvalidCoordinates(workspace);
             checkMissingArtifact(workspace);
             checkUnsupportedInheritedDependencies(workspace, repository);
@@ -852,6 +853,28 @@ public final class DependencyManagementRegressionChecks {
                 "The JTE runtime or extension API dependency was omitted.");
     }
 
+    private static void checkWildcardExclusions(Path workspace, TestRepository repository) throws Exception {
+        Dependency root = new Dependency("org.example", "wildcard-exclusion-root", "1.0");
+        Dependency direct = new Dependency("org.example", "wildcard-exclusion-direct", "1.0");
+        Dependency excluded = new Dependency("org.example", "wildcard-exclusion-transitive", "1.0");
+        String directDependency = "<dependency><groupId>" + direct.groupId() + "</groupId><artifactId>" + direct.artifactId()
+                + "</artifactId><version>" + direct.version() + "</version><exclusions><exclusion><groupId>*</groupId>"
+                + "<artifactId>*</artifactId></exclusion></exclusions></dependency>";
+        repository.addPom(root, pom(root, directDependency));
+        repository.addJar(root, emptyJar());
+        repository.addJar(direct, emptyJar());
+        repository.addPom(direct, pom(direct, dependencyXml(excluded, "runtime", "")));
+        Path project = project(workspace, "wildcard-exclusions");
+        writeProjectConfig(project, Map.of(root.key(), root.version()));
+        require(DependencyManager.restore(project) == 0, "A Maven wildcard exclusion was rejected.");
+        Map<?, ?> artifacts = (Map<?, ?>) ProjectConfiguration.read(project.resolve("jnew.lock"), 64 * 1024, "jnew.lock").get("artifacts");
+        require(artifacts.containsKey(root.coordinate()) && artifacts.containsKey(direct.coordinate())
+                        && !artifacts.containsKey(excluded.coordinate()) && artifacts.size() == 2,
+                "A wildcard exclusion removed its declared child or failed to exclude that child's transitive dependencies.");
+        require(repository.count(direct.repositoryPath("pom")) == 0,
+                "An all-artifact wildcard exclusion unnecessarily resolved the excluded child's POM.");
+    }
+
     private static void checkInvalidCoordinates(Path workspace) throws Exception {
         Path project = project(workspace, "invalid-coordinates");
         for (String coordinate : List.of("org.example", "../escape:artifact:1.0", "org.example:bad:[1,2)",
@@ -972,8 +995,9 @@ public final class DependencyManagementRegressionChecks {
         String basicDependency = dependencyXml(helper, "compile", "");
         requirePomRejected(workspace, repository, "dependency-management", new Dependency("org.example", "uses-management", "1.0"),
                 pom(new Dependency("org.example", "uses-management", "1.0"), "")
-                        .replace("</project>", "<dependencyManagement><dependencies>" + basicDependency
-                                + "</dependencies></dependencyManagement></project>"), "dependencyManagement");
+                        .replace("</project>", "<dependencyManagement><dependencies><dependency><groupId>org.example</groupId>"
+                                + "<artifactId>example-bom</artifactId><version>1.0</version><type>pom</type><scope>import</scope>"
+                                + "</dependency></dependencies></dependencyManagement></project>"), "BOM");
         requirePomRejected(workspace, repository, "unsupported-scope", new Dependency("org.example", "uses-unknown-scope", "1.0"),
                 pom(new Dependency("org.example", "uses-unknown-scope", "1.0"), dependencyXml(helper, "import", "")), "Unsupported dependency scope");
         requirePomRejected(workspace, repository, "invalid-optional", new Dependency("org.example", "uses-invalid-optional", "1.0"),
