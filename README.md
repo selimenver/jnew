@@ -57,6 +57,10 @@ jnew run
 | `jnew build` | Compile Java files recursively from `src` into `build`. |
 | `jnew run` | Build and run the single detected entry point. |
 | `jnew run --main example.app.Main` | Build and run the selected fully qualified class. |
+| `jnew add gg.jte:jte:3.2.5` | Add a fixed-version dependency, resolve its runtime dependencies, and restore the JARs. |
+| `jnew remove gg.jte:jte` | Remove a declared dependency and its now-unused lock entries. |
+| `jnew deps list` | List dependencies declared in `jnew.json`. |
+| `jnew restore` | Restore and verify dependencies, using `jnew.lock` when it matches the configuration. |
 | `jnew clean` | Remove regular `.class` files under `build`, preserving other files. |
 | `jnew info` | Show project name, type estimate, source count, build path, and buildability. |
 | `jnew install` | Install jnew for the current user. |
@@ -71,6 +75,38 @@ jnew run
 ```
 
 If automatic detection finds multiple valid entry points, specify one with `--main` or configure it in `jnew.json`. A library without an entry point builds normally but cannot be run directly.
+
+## Dependency management
+
+jnew resolves Java dependencies itself using Java standard-library APIs; it does not invoke Maven, Gradle, or another build tool. Maven Central is used only as the default artifact repository. Dependencies use fixed versions in `jnew.json`:
+
+```json
+{
+  "name": "MyWebApp",
+  "mainClass": "example.Main",
+  "dependencies": {
+    "gg.jte:jte": "3.2.5"
+  }
+}
+```
+
+JTE 3.2.5 is compatible with Java 17 and its Maven Central POM requires `gg.jte:jte-runtime:3.2.5` and `gg.jte:jte-extension-api:3.2.5`; the extension API also requires `jte-runtime`. jnew resolves all three artifacts. Use `jnew add gg.jte:jte:3.2.5` to declare and restore this dependency, or edit the `dependencies` object and run `jnew restore`. `jnew remove gg.jte:jte` updates the declaration and lockfile, and `jnew deps list` shows direct declarations.
+
+`jnew.lock` records each direct dependency's resolved artifact closure and SHA-256 hashes. `jnew restore` uses a matching lockfile to restore missing JARs without re-resolving versions; if the declared dependencies changed, it resolves their POMs and writes a new lockfile. Downloaded files are checked against repository `.sha256` files when available, and their computed hashes are recorded in the lockfile and local cache. Cached JARs are reused only after their recorded or repository-provided hash matches. These SHA-256 checks verify JAR bytes against the lockfile; the lockfile itself is not cryptographically signed or independently tamper-proof. Review `jnew.lock` changes and commit the file to version control so its contents can be audited and protected by the repository's normal review process.
+
+JARs are stored per user under `%LOCALAPPDATA%\jnew\cache` on Windows, `$XDG_CACHE_HOME/jnew` when configured on Linux, or `~/.cache/jnew` otherwise. POSIX cache directories are created owner-only; group/world-writable cache directories and unsafe writable ancestors are rejected. On Windows, jnew checks each cache directory and ancestor with Java's `AclFileAttributeView`, including inherited entries, and rejects grants that allow untrusted principals to create or modify files, delete entries, or change permissions or ownership. It also checks directory owners and rejects reparse points; if ACL inspection or principal trust cannot be established, cache use fails closed with an error. The current user, `SYSTEM`, `BUILTIN\Administrators`, and `TrustedInstaller` are trusted by this ACL policy, so a local administrator is outside the protection boundary. Cache publication is serialized across jnew processes with a protected cache-wide lock file; publication uses `SecureDirectoryStream` when the filesystem provider supports it, with a path-based fallback otherwise. That fallback cannot bind writes to a checked directory handle, so same-user processes that modify the cache concurrently remain outside the race-free guarantee.
+
+Before compilation or execution, locked JARs are copied to a temporary directory under the validated private cache and the staged copies are SHA-256 checked. jnew rechecks those staged bytes immediately before `javac`, entry-point inspection, and JVM launch rather than continuing to rely on mutable artifact-cache paths. Compiler and application child processes are tracked; interruption or timeout requests graceful termination, escalates to forced termination after a bounded wait, and confirms exit before staging cleanup. If exit cannot be confirmed, staged dependencies are retained and their paths are reported. Staging cleanup uses handle-relative deletion through `SecureDirectoryStream` where supported. Providers without safe handle-relative cleanup fail closed: jnew leaves the staging directory and its contents in place and reports the retained path rather than deleting through path-based checks. Cleanup also requires a reliable filesystem `fileKey`; if the provider does not expose one, jnew refuses cleanup and retains the staging directory instead of treating creation time as identity. After reviewing the reported path, retained temporary dependency files may require manual cleanup. Java's path-based classpaths and `ProcessBuilder` do not bind use to a verified file handle: a concurrent process running as the same user may still replace a staged file in the small interval after verification, and portable Java APIs cannot eliminate that race. Handle-relative cleanup avoids following a replaced staging link, but portable APIs cannot make final directory-name removal conditional on a file key; a same-user race can still interfere with cleanup. Avoid concurrently changing the cache while building or running. Paths containing the platform classpath separator are rejected because `javac` and `java` interpret them as multiple entries. `jnew build` and `jnew run` never silently download dependencies: they require a matching lockfile and verified cached JARs. If a required JAR is missing or invalid, the command explains that `jnew restore` is required; restore reports a network error when Maven Central cannot be reached.
+
+Each restore is limited to 1 GiB of response-body downloads, 2,048 HTTP requests (including checksums and parent POMs), five minutes elapsed time, and 1 GiB of newly written JAR and cache-checksum data. Repeated parent POMs are reused within the restore. POMs are limited to 4 MiB, 4 MiB of text, 50,000 XML elements, 128 nested elements, and 64 attributes per element (an XML provider may enforce stricter limits). A JAR is limited to 256 MiB compressed, 60,000 entries, a 32 MiB ZIP central directory, 4,096 characters per entry name, 128 MiB expanded per entry, and 512 MiB expanded in total; ZIP64 is not supported. Restore and each staged classpath also have a 1 GiB aggregate expanded-data limit. If a limit is exceeded, restore stops and does not publish a new lockfile; already verified cache entries may remain available.
+
+Dependency JARs with a non-empty manifest `Class-Path` attribute are rejected so they cannot add artifacts outside the verified lockfile classpath.
+
+Project configuration and lockfile writes stage complete content and use `ATOMIC_MOVE` when supported. On filesystems that do not support atomic moves, jnew falls back to a normal path-based move; Java does not guarantee that fallback is atomic, so avoid concurrent changes to project configuration during writes.
+
+Dependency staging cleanup deletes JAR entries relative to an open `SecureDirectoryStream` where available. If the provider cannot safely perform handle-relative cleanup, jnew retains the staging directory and reports its path rather than deleting through revalidated paths. Java cannot bind removal of the staging directory name itself to the verified identity on every provider; a same-user process able to modify the private cache can race that final name removal, which may fail or remove an empty replacement directory, but cleanup is non-recursive and does not delete files within a replacement directory. Review reported retained staging paths before manual cleanup.
+
+The POM resolver intentionally supports a small subset: explicit fixed-version JAR dependencies in compile/runtime scope, local POM properties (including `${project.version}`), optional dependencies, and exclusions. It rejects duplicate or unknown dependency fields, unsupported scopes and dependency types, mismatched artifact coordinates, duplicate dependency entries, unresolved compile/runtime versions, and conflicting transitive versions rather than guessing. Parent POM coordinates and cycles are checked; parent POMs declaring inherited compile/runtime dependencies fail closed. Parent property inheritance, `dependencyManagement`/BOM imports, profile dependencies, relocation, version ranges, classifiers, system scope/path, plugins, and non-JAR packaging/types are not implemented. POMs requiring those features fail with an explanation instead of silently omitting dependencies. JAR names, duplicate entries, declared and actual expanded sizes, and entry CRCs are checked before a JAR is cached or staged. Projects with no dependencies continue to build and run without a lockfile.
 
 ## Generated projects
 
@@ -103,6 +139,25 @@ On Linux, from the repository root:
 sh ./build-release.sh
 chmod +x jnew
 ./jnew --version
+```
+
+Run the dependency manager regression checks with a JDK 17 or newer. The default suite uses a local in-process repository and does not require network access; the optional `real-central-jte` mode downloads JTE 3.2.5 from Maven Central:
+
+```powershell
+New-Item -ItemType Directory -Force .\build\dependency-test-classes | Out-Null
+$sources = @((Get-ChildItem .\src -Filter *.java -File).FullName) + @((Get-ChildItem .\tests -Filter *.java -File).FullName)
+& "$env:JAVA_HOME\bin\javac.exe" --release 17 -Xlint:all -d .\build\dependency-test-classes $sources
+& "$env:JAVA_HOME\bin\java.exe" -cp .\build\dependency-test-classes DependencyManagementRegressionChecks
+& "$env:JAVA_HOME\bin\java.exe" -cp .\build\dependency-test-classes DependencyManagementRegressionChecks real-central-jte
+```
+
+On Linux, use the matching JDK commands:
+
+```sh
+mkdir -p build/dependency-test-classes
+javac --release 17 -Xlint:all -d build/dependency-test-classes src/*.java tests/*.java
+java -cp build/dependency-test-classes DependencyManagementRegressionChecks
+java -cp build/dependency-test-classes DependencyManagementRegressionChecks real-central-jte
 ```
 
 Do not package a JAR created by manually archiving an existing `build/` directory: it may contain stale classes or test output. The default release packaging workflows independently compile into fresh temporary output and compare the complete entry set and every JAR entry's SHA-256 against that output. Linux prebuilt mode instead checks the supplied JAR's expected SHA-256, complete production class inventory, manifest, and resource contents against a fresh local production build; it then stages the no-follow copy and rechecks its hash and inventory in the final archive. Test classes, missing entries, duplicate or unsafe entries, and unexpected resources fail closed in either mode.

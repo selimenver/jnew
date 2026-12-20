@@ -8,14 +8,22 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 
 public final class ProjectBuilder {
+    private static final long COMPILER_GRACEFUL_TERMINATION_MILLIS = 1_000;
+    private static final long COMPILER_FORCED_TERMINATION_MILLIS = 5_000;
+
     private ProjectBuilder() { }
 
     public static int build() {
-        Path projectRoot = Path.of("").toAbsolutePath().normalize();
+        return build(Path.of("").toAbsolutePath().normalize());
+    }
+
+    static int build(Path projectRoot) {
+        projectRoot = projectRoot.toAbsolutePath().normalize();
         Path sourceDir = projectRoot.resolve("src");
         Path buildDir = projectRoot.resolve("build");
         ProjectFileSafety.TreeSnapshot sourceTree;
@@ -71,8 +79,16 @@ public final class ProjectBuilder {
         }
         Path stagedSources = stagingRoot.resolve("sources");
         Path staging = stagingRoot.resolve("classes");
+        DependencyManager.StagedClassPath dependencyClassPath = null;
+        boolean retainBuildStaging = false;
 
         try {
+            try {
+                dependencyClassPath = DependencyManager.classPathForBuild(projectRoot);
+            } catch (IOException | SecurityException e) {
+                return CommandParser.error("Could not verify project dependencies: " + e.getMessage(), null);
+            }
+            List<Path> dependencyJars = dependencyClassPath.paths();
             Files.createDirectory(stagedSources);
             Files.createDirectory(staging);
             List<Path> stagedSourceFiles = stageSources(sourceDir, sourceTree.files(), stagedSources);
@@ -83,14 +99,25 @@ public final class ProjectBuilder {
             command.add("-proc:none");
             command.add("--release");
             command.add("17");
+            if (!dependencyJars.isEmpty()) {
+                command.add("-classpath");
+                command.add(DependencyManager.classPathString(staging, dependencyJars));
+            }
             command.add("-d");
             command.add(staging.toString());
             for (Path source : stagedSourceFiles) command.add(source.toString());
             System.out.println("Building " + sources.size() + " Java source file(s)...");
+            dependencyClassPath.verify();
             compiler = new ProcessBuilder(command).inheritIO().start();
+            dependencyClassPath.trackProcess(compiler);
             if (!compiler.waitFor(10, java.util.concurrent.TimeUnit.MINUTES)) {
-                stopProcess(compiler);
-                return CommandParser.error("Compilation exceeded the 10-minute time limit.", "Reduce the project size or complexity and try again.");
+                ProjectRunner.ProcessTermination termination = stopProcess(compiler);
+                retainBuildStaging = !termination.terminated();
+                String message = termination.terminated()
+                        ? "Compilation exceeded the 10-minute time limit."
+                        : "Compilation exceeded the 10-minute time limit and javac could not be confirmed stopped; build staging will be retained at '"
+                                + stagingRoot + "'.";
+                return CommandParser.error(message, "Reduce the project size or complexity and try again.");
             }
             int result = compiler.exitValue();
             if (result != 0) {
@@ -101,15 +128,29 @@ public final class ProjectBuilder {
             publishBuild(projectRoot, staging, buildDir, existingBuild != null);
             System.out.println("Build succeeded. Classes are in 'build'.");
             return 0;
-        } catch (IOException | SecurityException e) {
+        } catch (IOException | SecurityException | IllegalArgumentException e) {
             return CommandParser.error("Could not safely build the project: " + e.getMessage(), "Check permissions and remove conflicting build paths before retrying.");
         } catch (InterruptedException e) {
-            if (compiler != null) stopProcess(compiler);
+            ProjectRunner.ProcessTermination termination = compiler == null
+                    ? new ProjectRunner.ProcessTermination(true, false) : stopProcess(compiler);
+            retainBuildStaging = !termination.terminated();
             Thread.currentThread().interrupt();
-            return CommandParser.error("Build was interrupted.", null);
+            String message = termination.terminated()
+                    ? "Build was interrupted."
+                    : "Build was interrupted; javac could not be confirmed stopped, so build staging will be retained at '"
+                            + stagingRoot + "'.";
+            return CommandParser.error(message, null);
         } finally {
-            try { deleteTreeNoFollow(stagingRoot); }
-            catch (IOException e) { System.err.println("Warning: could not remove build staging directory '" + stagingRoot + "': " + e.getMessage()); }
+            if (dependencyClassPath != null) {
+                try { dependencyClassPath.close(); }
+                catch (IOException e) { System.err.println("Warning: could not remove staged dependency JARs: " + e.getMessage()); }
+            }
+            if (retainBuildStaging || compiler != null && compiler.isAlive()) {
+                System.err.println("Warning: javac may still be using build staging; retained at '" + stagingRoot + "'.");
+            } else {
+                try { deleteTreeNoFollow(stagingRoot); }
+                catch (IOException e) { System.err.println("Warning: could not remove build staging directory '" + stagingRoot + "': " + e.getMessage()); }
+            }
         }
     }
 
@@ -154,14 +195,14 @@ public final class ProjectBuilder {
         return Files.isRegularFile(bundled) && Files.isExecutable(bundled) ? bundled.toString() : name;
     }
 
-    private static void stopProcess(Process process) {
-        process.destroyForcibly();
-        boolean interrupted = false;
-        while (process.isAlive()) {
-            try { process.waitFor(); }
-            catch (InterruptedException e) { interrupted = true; }
-        }
-        if (interrupted) Thread.currentThread().interrupt();
+    static ProjectRunner.ProcessTermination stopProcess(Process process) {
+        return stopProcess(process, COMPILER_GRACEFUL_TERMINATION_MILLIS, COMPILER_FORCED_TERMINATION_MILLIS);
+    }
+
+    static ProjectRunner.ProcessTermination stopProcess(Process process, long gracefulTimeoutMillis, long forcedTimeoutMillis) {
+        ProjectRunner.ProcessTermination termination = ProjectRunner.terminateProcess(process, gracefulTimeoutMillis, forcedTimeoutMillis);
+        if (termination.interrupted()) Thread.currentThread().interrupt();
+        return termination;
     }
 
     private static void preserveNonClassFiles(ProjectFileSafety.TreeSnapshot oldBuild, Path staging) throws IOException {
@@ -183,7 +224,9 @@ public final class ProjectBuilder {
     private static List<Path> stageSources(Path sourceRoot, List<Path> files, Path stagingRoot) throws IOException {
         List<Path> staged = new ArrayList<>();
         long totalBytes = 0;
-        for (Path source : files) {
+        List<Path> orderedFiles = files.stream().sorted(Comparator.comparing(file ->
+                sourceRoot.relativize(file).toString().replace(file.getFileSystem().getSeparator(), "/"))).toList();
+        for (Path source : orderedFiles) {
             if (!source.getFileName().toString().endsWith(".java")) continue;
             var attributes = Files.readAttributes(source, java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
             ProjectFileSafety.rejectSpecial(source, attributes);

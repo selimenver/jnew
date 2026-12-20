@@ -1,3 +1,4 @@
+import java.nio.file.Path;
 import java.util.Arrays;
 
 /** Parses the jnew command line and delegates work to the relevant component. */
@@ -7,6 +8,10 @@ public final class CommandParser {
     private CommandParser() { }
 
     public static int execute(String[] args) {
+        return execute(args, currentProject());
+    }
+
+    static int execute(String[] args, Path projectRoot) {
         if (args.length == 0) {
             printHelp();
             return 0;
@@ -30,15 +35,36 @@ public final class CommandParser {
         return switch (command) {
             case "list" -> noOptions(command, options, () -> { ProjectGenerator.list(); return 0; });
             case "new" -> create(options);
-            case "build" -> noOptions(command, options, ProjectBuilder::build);
-            case "run" -> run(options);
+            case "build" -> noOptions(command, options, () -> ProjectBuilder.build(projectRoot));
+            case "run" -> run(options, projectRoot);
             case "clean" -> noOptions(command, options, ProjectManager::clean);
             case "info" -> noOptions(command, options, ProjectManager::info);
             case "install" -> noOptions(command, options, InstallationCommand::install);
             case "uninstall" -> noOptions(command, options, InstallationCommand::uninstall);
+            case "add" -> dependencyAdd(options, projectRoot);
+            case "remove" -> dependencyRemove(options, projectRoot);
+            case "deps" -> dependencies(options, projectRoot);
+            case "restore" -> noOptions(command, options, () -> DependencyManager.restore(projectRoot));
             default -> error("Unknown command '" + command + "'.", "Run 'jnew --help' to see available commands.");
         };
     }
+
+    private static int dependencyAdd(String[] args, Path projectRoot) {
+        if (args.length != 1) return usageError("add", "A group:artifact:version coordinate is required.");
+        return DependencyManager.add(projectRoot, args[0]);
+    }
+
+    private static int dependencyRemove(String[] args, Path projectRoot) {
+        if (args.length != 1) return usageError("remove", "A group:artifact coordinate is required.");
+        return DependencyManager.remove(projectRoot, args[0]);
+    }
+
+    private static int dependencies(String[] args, Path projectRoot) {
+        if (args.length != 1 || !args[0].equals("list")) return usageError("deps", "Use 'jnew deps list'.");
+        return DependencyManager.list(projectRoot);
+    }
+
+    private static Path currentProject() { return Path.of("").toAbsolutePath().normalize(); }
 
     private static int create(String[] args) {
         if (args.length == 0) return usageError("new", "A template name is required.");
@@ -61,7 +87,7 @@ public final class CommandParser {
         return ProjectGenerator.create(template, name, initializeGit);
     }
 
-    private static int run(String[] args) {
+    private static int run(String[] args, Path projectRoot) {
         String mainClass = null;
         for (int i = 0; i < args.length; i++) {
             if (args[i].equals("--main")) {
@@ -72,7 +98,7 @@ public final class CommandParser {
                 return usageError("run", "Unknown option or extra argument '" + args[i] + "'.");
             }
         }
-        return ProjectRunner.run(mainClass);
+        return ProjectRunner.run(projectRoot, mainClass);
     }
 
     private static int noOptions(String command, String[] args, Action action) {
@@ -111,7 +137,7 @@ public final class CommandParser {
 
     private static boolean isHelp(String arg) { return arg.equals("--help") || arg.equals("-h"); }
     private static boolean isVersion(String arg) { return arg.equals("--version") || arg.equals("-v"); }
-    private static boolean knownCommand(String command) { return switch (command) { case "list", "new", "build", "run", "clean", "info", "install", "uninstall" -> true; default -> false; }; }
+    private static boolean knownCommand(String command) { return switch (command) { case "list", "new", "build", "run", "clean", "info", "install", "uninstall", "add", "remove", "deps", "restore" -> true; default -> false; }; }
 
     private static void printCommandHelp(String command) {
         if (knownCommand(command)) System.out.println("Usage: jnew " + commandUsage(command));
@@ -122,7 +148,11 @@ public final class CommandParser {
         return switch (command) {
             case "new" -> "new <console|library> -n <name> [--git]";
             case "run" -> "run [--main <fully-qualified-class>]";
+            case "add" -> "add <group:artifact:version>";
+            case "remove" -> "remove <group:artifact>";
+            case "deps" -> "deps list";
             case "build", "clean", "info", "list", "install", "uninstall" -> command;
+            case "restore" -> "restore";
             default -> "--help";
         };
     }
@@ -138,6 +168,10 @@ public final class CommandParser {
                   list                      List available templates
                   build                     Compile sources from ./src into ./build
                   run [--main <class>]      Build and run a project entry point
+                  add <group:artifact:version>  Add and restore a fixed-version dependency
+                  remove <group:artifact>   Remove a declared dependency
+                  deps list                 List declared dependencies
+                  restore                   Restore dependencies from Maven Central
                   clean                     Remove generated .class files under ./build
                   info                      Show information about the current project
                   install                   Install jnew for the current user
