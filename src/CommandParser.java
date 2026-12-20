@@ -3,7 +3,7 @@ import java.util.Arrays;
 
 /** Parses the jnew command line and delegates work to the relevant component. */
 public final class CommandParser {
-    private static final String VERSION = "1.1.1";
+    private static final String VERSION = "1.2.0";
 
     private CommandParser() { }
 
